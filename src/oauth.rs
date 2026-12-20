@@ -434,14 +434,13 @@ impl OAuthStore {
         let now = Utc::now().timestamp();
         let th = sha256_hex(token);
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let row: Option<(String, String, i64, i64)> = conn
+        let (client_id, scope, exp, revoked): (String, String, i64, i64) = conn
             .query_row(
                 "SELECT client_id, scope, expires_at, revoked FROM tokens WHERE token_hash = ?1 AND kind = 'access'",
                 params![th],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok()?;
-        let (client_id, scope, exp, revoked) = row?;
         if revoked != 0 || exp < now {
             return None;
         }
