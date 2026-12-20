@@ -1,0 +1,715 @@
+mod config;
+mod engine;
+mod mcp;
+mod oauth;
+mod patch;
+mod security;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine;
+use serde_json::{json, Value};
+use tower_http::limit::RequestBodyLimitLayer;
+use url::form_urlencoded;
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::oauth::{CsrfPayload, OAuthStore};
+use crate::security::{html_escape, AuditLog, LoginGuard, RateLimiter};
+
+struct AppState {
+    cfg: Config,
+    store: OAuthStore,
+    limiter: RateLimiter,
+    login_guard: LoginGuard,
+    audit: AuditLog,
+}
+
+fn security_headers(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp
+}
+
+fn client_ip(headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
+    if let Some(cf) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return cf.to_string();
+    }
+    addr.map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let rest = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
+    Some(rest.trim())
+}
+
+fn parse_basic_auth(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+    let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return (None, None);
+    };
+    let Some(b64) = raw.strip_prefix("Basic ").or_else(|| raw.strip_prefix("basic ")) else {
+        return (None, None);
+    };
+    let Ok(bytes) = B64_STD.decode(b64.trim()) else {
+        return (None, None);
+    };
+    let Ok(decoded) = String::from_utf8(bytes) else {
+        return (None, None);
+    };
+    if let Some((u, p)) = decoded.split_once(':') {
+        let dec_u = form_urlencoded::parse(format!("k={u}").as_bytes())
+            .next()
+            .map(|(_, v)| v.to_string());
+        let dec_p = form_urlencoded::parse(format!("k={p}").as_bytes())
+            .next()
+            .map(|(_, v)| v.to_string());
+        (dec_u, dec_p)
+    } else {
+        (None, None)
+    }
+}
+
+fn parse_kv_body(headers: &HeaderMap, body: &Bytes) -> HashMap<String, String> {
+    let ctype = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ctype.contains("application/json") {
+        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) {
+            return map
+                .into_iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                .collect();
+        }
+    }
+    form_urlencoded::parse(body)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+async fn healthz() -> Response {
+    security_headers((StatusCode::OK, Json(json!({ "ok": true, "service": "gemini-web-mcp" }))).into_response())
+}
+
+async fn protected_resource_metadata(State(st): State<Arc<AppState>>) -> Response {
+    security_headers(
+        (
+            StatusCode::OK,
+            Json(json!({
+                "resource": st.cfg.resource_url(),
+                "authorization_servers": [st.cfg.public_base_url],
+                "bearer_methods_supported": ["header"],
+                "scopes_supported": st.cfg.allowed_scopes,
+            })),
+        )
+            .into_response(),
+    )
+}
+
+async fn auth_server_metadata(State(st): State<Arc<AppState>>) -> Response {
+    let base = &st.cfg.public_base_url;
+    security_headers(
+        (
+            StatusCode::OK,
+            Json(json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+                "revocation_endpoint": format!("{base}/revoke"),
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+                "scopes_supported": st.cfg.allowed_scopes,
+            })),
+        )
+            .into_response(),
+    )
+}
+
+async fn register_client(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let ip = client_ip(&headers, Some(addr));
+    if !st.limiter.allow(&format!("reg:{ip}")) {
+        return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limit_exceeded" }))).into_response());
+    }
+    match st.store.register_client(&st.cfg, &body) {
+        Ok(reg) => {
+            st.audit.write(json!({ "event": "oauth_client_registered", "ip": ip, "client_id": reg["client_id"] }));
+            security_headers((StatusCode::CREATED, Json(reg)).into_response())
+        }
+        Err(e) => security_headers(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_client_metadata", "error_description": e.to_string() })),
+            )
+                .into_response(),
+        ),
+    }
+}
+
+async fn authorize_get(
+    State(st): State<Arc<AppState>>,
+    Query(qs): Query<HashMap<String, String>>,
+) -> Response {
+    let client_id = qs.get("client_id").map(String::as_str).unwrap_or("");
+    let redirect_uri = qs.get("redirect_uri").map(String::as_str).unwrap_or("");
+    let code_challenge = qs.get("code_challenge").map(String::as_str).unwrap_or("");
+    let method = qs.get("code_challenge_method").map(String::as_str).unwrap_or("");
+    let response_type = qs.get("response_type").map(String::as_str).unwrap_or("");
+    let state = qs.get("state").cloned().unwrap_or_default();
+    let scope = st.store.sanitize_scope(&st.cfg, qs.get("scope").map(String::as_str).unwrap_or(""));
+
+    let Ok(Some(client)) = st.store.get_client(client_id) else {
+        return security_headers((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_client" }))).into_response());
+    };
+    if !client.redirect_uris.iter().any(|u| u == redirect_uri)
+        || response_type != "code"
+        || method != "S256"
+        || code_challenge.is_empty()
+    {
+        return security_headers((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_request" }))).into_response());
+    }
+
+    let payload = CsrfPayload {
+        client_id: client.client_id,
+        redirect_uri: redirect_uri.to_string(),
+        code_challenge: code_challenge.to_string(),
+        scope: scope.clone(),
+        state,
+    };
+    let Ok(csrf) = st.store.create_csrf(&payload) else {
+        return security_headers((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "server_error" }))).into_response());
+    };
+
+    let page = format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorize gemini-web-mcp</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;max-width:460px;margin:48px auto;padding:0 16px;background:#f7f5ef;color:#111}}
+.card{{background:#fff;border:2px solid #111;padding:24px;box-shadow:5px 5px 0 #111}}
+h2{{margin-top:0}}
+code{{background:#f0ece1;padding:2px 5px;word-break:break-all;font-size:13px}}
+input,button{{width:100%;box-sizing:border-box;padding:11px;margin-top:12px;font-size:15px;border:2px solid #111}}
+button{{background:#111;color:#fff;cursor:pointer;font-weight:600}}
+</style>
+</head>
+<body>
+<div class="card">
+<h2>授权接入 gemini-web-mcp</h2>
+<p>客户端：<strong>{}</strong></p>
+<p>回调地址：<code>{}</code></p>
+<p>权限范围：<code>{}</code></p>
+<form method="POST" action="/authorize">
+<input type="hidden" name="csrf" value="{}">
+<label>主人口令：<input type="password" name="passcode" required autofocus autocomplete="current-password"></label>
+<button type="submit">确认授权</button>
+</form>
+</div>
+</body>
+</html>"#,
+        html_escape(&client.client_name),
+        html_escape(redirect_uri),
+        html_escape(&scope),
+        html_escape(&csrf),
+    );
+    let mut resp = Html(page).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"),
+    );
+    security_headers(resp)
+}
+
+async fn authorize_post(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ip = client_ip(&headers, Some(addr));
+    if st.login_guard.is_locked(&ip) {
+        return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "temporarily_locked" }))).into_response());
+    }
+    let form = parse_kv_body(&headers, &body);
+    let csrf = form.get("csrf").map(String::as_str).unwrap_or("");
+    let passcode = form.get("passcode").map(String::as_str).unwrap_or("");
+    let Ok(Some(payload)) = st.store.consume_csrf(csrf) else {
+        return security_headers((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_csrf" }))).into_response());
+    };
+    if !st.store.verify_passcode(passcode) {
+        st.login_guard.record_failure(&ip);
+        st.audit.write(json!({ "event": "oauth_login_failed", "ip": ip }));
+        return security_headers((StatusCode::FORBIDDEN, "Invalid passcode").into_response());
+    }
+    st.login_guard.reset(&ip);
+    let Ok(code) = st.store.issue_code(
+        &payload.client_id,
+        &payload.redirect_uri,
+        &payload.code_challenge,
+        &payload.scope,
+    ) else {
+        return security_headers((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "server_error" }))).into_response());
+    };
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("code", &code);
+    if !payload.state.is_empty() {
+        serializer.append_pair("state", &payload.state);
+    }
+    let sep = if payload.redirect_uri.contains('?') { '&' } else { '?' };
+    let location = format!("{}{sep}{}", payload.redirect_uri, serializer.finish());
+    st.audit.write(json!({ "event": "oauth_code_issued", "ip": ip, "client_id": payload.client_id }));
+    security_headers(Redirect::to(&location).into_response())
+}
+
+async fn token_endpoint(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ip = client_ip(&headers, Some(addr));
+    if !st.limiter.allow(&format!("tok:{ip}")) {
+        return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limit_exceeded" }))).into_response());
+    }
+    let data = parse_kv_body(&headers, &body);
+    let (bu, bp) = parse_basic_auth(&headers);
+    let client_id = data
+        .get("client_id")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .or(bu.as_deref())
+        .unwrap_or("");
+    let client_secret = data
+        .get("client_secret")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .or(bp.as_deref());
+    let grant = data.get("grant_type").map(String::as_str).unwrap_or("");
+
+    let result = match grant {
+        "authorization_code" => st.store.exchange_code(
+            &st.cfg,
+            data.get("code").map(String::as_str).unwrap_or(""),
+            client_id,
+            data.get("redirect_uri").map(String::as_str).unwrap_or(""),
+            data.get("code_verifier").map(String::as_str).unwrap_or(""),
+            client_secret,
+        ),
+        "refresh_token" => st.store.refresh_token(
+            &st.cfg,
+            data.get("refresh_token").map(String::as_str).unwrap_or(""),
+            if client_id.is_empty() { None } else { Some(client_id) },
+            client_secret,
+        ),
+        _ => return security_headers((StatusCode::BAD_REQUEST, Json(json!({ "error": "unsupported_grant_type" }))).into_response()),
+    };
+
+    match result {
+        Ok(tok) => {
+            st.audit.write(json!({ "event": "oauth_token_issued", "ip": ip, "grant": grant }));
+            security_headers((StatusCode::OK, Json(tok)).into_response())
+        }
+        Err(e) => security_headers((StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))).into_response()),
+    }
+}
+
+async fn revoke_endpoint(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let data = parse_kv_body(&headers, &body);
+    if let Some(tok) = data.get("token") {
+        st.store.revoke(tok);
+    }
+    security_headers((StatusCode::OK, Json(json!({ "ok": true }))).into_response())
+}
+
+async fn mcp_options() -> Response {
+    let mut resp = (StatusCode::NO_CONTENT, "").into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version"),
+    );
+    security_headers(resp)
+}
+
+async fn mcp_get() -> Response {
+    let mut resp = (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response();
+    resp.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("POST, DELETE, OPTIONS"));
+    security_headers(resp)
+}
+
+async fn mcp_delete() -> Response {
+    security_headers((StatusCode::NO_CONTENT, "").into_response())
+}
+
+async fn mcp_post(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ip = client_ip(&headers, Some(addr));
+    if !st.limiter.allow(&format!("ip:{ip}")) {
+        return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limit_exceeded" }))).into_response());
+    }
+    let Some((subject, scope)) = extract_bearer(&headers).and_then(|tok| st.store.verify_bearer(&st.cfg, tok)) else {
+        let mut resp = (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+        let www = format!(
+            "Bearer realm=\"gemini-web-mcp\", resource_metadata=\"{}\"",
+            st.cfg.resource_metadata_url()
+        );
+        if let Ok(hv) = HeaderValue::from_str(&www) {
+            resp.headers_mut().insert(header::WWW_AUTHENTICATE, hv);
+        }
+        return security_headers(resp);
+    };
+    if !st.limiter.allow(&format!("sub:{subject}")) {
+        return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limit_exceeded" }))).into_response());
+    }
+    let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+        return security_headers(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } })),
+            )
+                .into_response(),
+        );
+    };
+
+    let t0 = Instant::now();
+    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("batch").to_string();
+    let tool = if method == "tools/call" {
+        msg.pointer("/params/name").and_then(|v| v.as_str()).map(String::from)
+    } else {
+        None
+    };
+
+    let st_bg = Arc::clone(&st);
+    let scope_bg = scope.clone();
+    let msg_bg = msg.clone();
+    let (resp_opt, is_init) = tokio::task::spawn_blocking(move || {
+        mcp::handle_rpc(&st_bg.cfg, &st_bg.store, &scope_bg, &msg_bg)
+    })
+    .await
+    .unwrap_or((None, false));
+
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    st.audit.write(json!({
+        "event": "mcp_rpc",
+        "ip": ip,
+        "subject": subject,
+        "method": method,
+        "tool": tool,
+        "ms": (ms * 10.0).round() / 10.0,
+    }));
+
+    match resp_opt {
+        None => security_headers((StatusCode::ACCEPTED, "").into_response()),
+        Some(payload) => {
+            let mut resp = (StatusCode::OK, Json(payload)).into_response();
+            if is_init {
+                if let Ok(sid) = HeaderValue::from_str(&Uuid::new_v4().simple().to_string()) {
+                    resp.headers_mut().insert("mcp-session-id", sid);
+                }
+            }
+            security_headers(resp)
+        }
+    }
+}
+
+fn build_router(state: Arc<AppState>) -> Router {
+    let body_limit = state.cfg.max_body_bytes;
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/.well-known/oauth-protected-resource", get(protected_resource_metadata))
+        .route("/.well-known/oauth-protected-resource/mcp", get(protected_resource_metadata))
+        .route("/.well-known/oauth-authorization-server", get(auth_server_metadata))
+        .route("/register", post(register_client))
+        .route("/authorize", get(authorize_get).post(authorize_post))
+        .route("/token", post(token_endpoint))
+        .route("/revoke", post(revoke_endpoint))
+        .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete).options(mcp_options))
+        .layer(RequestBodyLimitLayer::new(body_limit))
+        .with_state(state)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cfg = Config::from_env()?;
+    let store = OAuthStore::open(&cfg)?;
+    let audit = AuditLog::new(cfg.state_dir.join("audit.jsonl"));
+    let limiter = RateLimiter::new(cfg.rate_limit_per_min);
+    let login_guard = LoginGuard::new(5, 900);
+    let bind = cfg.bind_addr.clone();
+    let root_disp = cfg.allowed_root.display().to_string();
+    let public_disp = cfg.public_base_url.clone();
+
+    let state = Arc::new(AppState {
+        cfg,
+        store,
+        limiter,
+        login_guard,
+        audit,
+    });
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    println!("gemini-web-mcp listening on http://{bind}/mcp (public={public_disp}, root={root_disp})");
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_state() -> (Arc<AppState>, PathBufGuard) {
+        let base = std::env::temp_dir().join(format!("gwm_rs_test_{}", Uuid::new_v4().simple()));
+        let repo = base.join("repo");
+        let state_dir = base.join("state");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/app.py"),
+            "def greet(name):\n    # shortcut: naive\n    return 'hi ' + name\n\ndef run():\n    return greet('x')\n",
+        )
+        .unwrap();
+        fs::write(repo.join(".env"), "SECRET=abc\n").unwrap();
+        fs::write(repo.join("README.md"), "See `src/app.py` and `src/nope.py`.\n").unwrap();
+
+        let outside = base.join("outside.txt");
+        fs::write(&outside, "OUTSIDE").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, repo.join("evil_link.txt")).unwrap();
+
+        let cfg = Config {
+            bind_addr: "127.0.0.1:0".to_string(),
+            public_base_url: "https://mcp.example.com".to_string(),
+            allowed_root: repo.canonicalize().unwrap(),
+            state_dir: state_dir.clone(),
+            owner_passcode: Some("test-pass".to_string()),
+            owner_passcode_hash: None,
+            static_bearer_token: Some("static-tok".to_string()),
+            max_output_chars: 32_000,
+            max_body_bytes: 1_048_576,
+            rate_limit_per_min: 120,
+            access_token_ttl_secs: 3600,
+            refresh_token_ttl_secs: 86_400,
+            allow_localhost_redirect: true,
+            enable_write_tool: true,
+            enable_verify_tool: true,
+            allowed_scopes: vec![
+                "mcp:read".to_string(),
+                "mcp:write".to_string(),
+                "mcp:verify".to_string(),
+            ],
+        };
+        let store = OAuthStore::open(&cfg).unwrap();
+        let audit = AuditLog::new(state_dir.join("audit.jsonl"));
+        let st = Arc::new(AppState {
+            cfg,
+            store,
+            limiter: RateLimiter::new(120),
+            login_guard: LoginGuard::new(3, 60),
+            audit,
+        });
+        (st, PathBufGuard(base))
+    }
+
+    struct PathBufGuard(std::path::PathBuf);
+    impl Drop for PathBufGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_security_and_tools_end_to_end() {
+        let (st, _g) = test_state();
+        let app = build_router(st.clone());
+
+        // Unauthorized /mcp returns 401 + RFC 9728 metadata header
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("oauth-protected-resource"));
+
+        // tools/list returns 8 tools with honest annotations
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer static-tok")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let tools = v["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 8);
+
+        // Sensitive .env blocked
+        let denied = mcp::handle_rpc(
+            &st.cfg,
+            &st.store,
+            "mcp:read mcp:write mcp:verify",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "dev_pack_slices", "arguments": { "slices": [".env:1-5"] } }
+            }),
+        )
+        .0
+        .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("SECURITY_DENIED"));
+
+        // Symlink escape blocked
+        let sym = mcp::handle_rpc(
+            &st.cfg,
+            &st.store,
+            "mcp:read",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "dev_pack_slices", "arguments": { "slices": ["evil_link.txt:1-2"] } }
+            }),
+        )
+        .0
+        .unwrap();
+        assert_eq!(sym["result"]["isError"], true);
+
+        // Patch denied without mcp:write scope
+        let no_scope = mcp::handle_rpc(
+            &st.cfg,
+            &st.store,
+            "mcp:read",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "dev_ast_patch",
+                    "arguments": { "edits": [{ "path": "src/app.py", "hunks": [{ "old": "'hi ' + name", "new": "f'hi {name}'" }] }] }
+                }
+            }),
+        )
+        .0
+        .unwrap();
+        assert_eq!(no_scope["result"]["isError"], true);
+
+        // Atomic patch works with mcp:write
+        let patched = mcp::handle_rpc(
+            &st.cfg,
+            &st.store,
+            "mcp:read mcp:write mcp:verify",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "dev_ast_patch",
+                    "arguments": { "edits": [{ "path": "src/app.py", "hunks": [{ "old": "'hi ' + name", "new": "f'hello {name}'" }] }] }
+                }
+            }),
+        )
+        .0
+        .unwrap();
+        assert_eq!(patched["result"]["isError"], false);
+        assert!(fs::read_to_string(st.cfg.allowed_root.join("src/app.py"))
+            .unwrap()
+            .contains("f'hello {name}'"));
+
+        // Protected config write blocked
+        let cfg_block = mcp::handle_rpc(
+            &st.cfg,
+            &st.store,
+            "mcp:read mcp:write mcp:verify",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "dev_ast_patch", "arguments": { "edits": [{ "path": ".gemini-devkit.json", "content": "{}" }] } }
+            }),
+        )
+        .0
+        .unwrap();
+        assert_eq!(cfg_block["result"]["isError"], true);
+
+        // PKCE S256 verification sanity check
+        let verifier = "a".repeat(50);
+        use sha2::{Digest, Sha256};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        assert!(crate::oauth::verify_pkce_s256(&verifier, &challenge));
+        assert!(!crate::oauth::verify_pkce_s256(&"b".repeat(50), &challenge));
+    }
+}

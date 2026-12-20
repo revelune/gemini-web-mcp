@@ -1,0 +1,15 @@
+[Unit]
+Description=gemini-web-mcp Streamable HTTP MCP Server
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/path/to/gemini-web-mcp/env
+ExecStart=/usr/local/bin/gemini-web-mcp
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
