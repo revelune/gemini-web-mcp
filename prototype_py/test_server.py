@@ -132,14 +132,17 @@ class GeminiWebMcpProtoTest(unittest.TestCase):
         # Fresh CSRF + right passcode
         st, _, html_raw = self._req("GET", f"/authorize?{q}")
         csrf = re.search(r'name="csrf" value="([^"]+)"', html_raw.decode()).group(1)
-        st, hdrs, _ = self._req(
+        st, _, bridge_raw = self._req(
             "POST",
             "/authorize",
             urllib.parse.urlencode({"csrf": csrf, "passcode": "correct-horse-battery"}).encode(),
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
-        self.assertEqual(st, 302)
-        cb = urllib.parse.urlparse(hdrs["Location"])
+        self.assertEqual(st, 200)
+        loc_match = re.search(r'url=([^"]+)"', bridge_raw.decode())
+        self.assertIsNotNone(loc_match)
+        import html as _html
+        cb = urllib.parse.urlparse(_html.unescape(loc_match.group(1)))
         cb_q = urllib.parse.parse_qs(cb.query)
         self.assertEqual(cb_q["state"][0], "xyz123")
         code = cb_q["code"][0]
@@ -162,13 +165,14 @@ class GeminiWebMcpProtoTest(unittest.TestCase):
         # Re-issue fresh code since consumed on failed check (strict replay protection)
         st, _, html_raw = self._req("GET", f"/authorize?{q}")
         csrf = re.search(r'name="csrf" value="([^"]+)"', html_raw.decode()).group(1)
-        st, hdrs, _ = self._req(
+        st, _, bridge_raw = self._req(
             "POST",
             "/authorize",
             urllib.parse.urlencode({"csrf": csrf, "passcode": "correct-horse-battery"}).encode(),
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
-        code = urllib.parse.parse_qs(urllib.parse.urlparse(hdrs["Location"]).query)["code"][0]
+        self.assertEqual(st, 200)
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(_html.unescape(re.search(r'url=([^"]+)"', bridge_raw.decode()).group(1))).query)["code"][0]
         st, _, tok_raw = self._req(
             "POST",
             "/token",

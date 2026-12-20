@@ -1254,17 +1254,17 @@ def make_handler(cfg: Config, store: OAuthStore, limiter: RateLimiter, login_gua
 <style>body{{font-family:system-ui,sans-serif;max-width:440px;margin:48px auto;padding:0 16px;background:#f7f5ef;color:#111}}
 .card{{background:#fff;border:2px solid #111;padding:24px;box-shadow:4px 4px 0 #111}}
 input,button{{width:100%;box-sizing:border-box;padding:10px;margin-top:12px;font-size:15px}}
-button{{background:#111;color:#fff;border:0;cursor:pointer}}</style></head>
+button{{background:#111;color:#fff;border:0;cursor:pointer}}button:disabled{{opacity:.6}}</style></head>
 <body><div class="card"><h2>授权接入 gemini-web-mcp</h2>
 <p>客户端：<b>{html.escape(client['client_name'])}</b></p>
 <p>回调：<code>{html.escape(redirect_uri)}</code></p>
 <p>权限范围：<code>{html.escape(scope)}</code></p>
-<form method="POST" action="/authorize">
+<form method="POST" action="/authorize" onsubmit="var b=this.querySelector('button');if(b){{b.disabled=true;b.textContent='正在跳转回客户端...';}}">
 <input type="hidden" name="csrf" value="{html.escape(csrf)}">
 <label>主人口令：<input type="password" name="passcode" required autofocus></label>
 <button type="submit">确认授权</button>
 </form></div></body></html>""".encode("utf-8")
-                self._send_bytes(200, page, "text/html; charset=utf-8", {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"})
+                self._send_bytes(200, page, "text/html; charset=utf-8", {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'"})
                 return
             if path == "/mcp":
                 self._send_bytes(405, b"Method Not Allowed", "text/plain", {"Allow": "POST, DELETE, OPTIONS"})
@@ -1302,7 +1302,8 @@ button{{background:#111;color:#fff;border:0;cursor:pointer}}</style></head>
                 form = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode("utf-8")).items()}
                 params = store.consume_csrf(form.get("csrf", ""))
                 if not params:
-                    self._send_json(400, {"error": "invalid_csrf"})
+                    err_page = "<!doctype html><html lang='zh-CN'><meta charset='utf-8'><body><h2>授权页面已提交或已过期</h2><p>请关闭此页，回到 Gemini 重新点击连接。</p></body></html>".encode("utf-8")
+                    self._send_bytes(400, err_page, "text/html; charset=utf-8", {"Content-Security-Policy": "default-src 'none'"})
                     return
                 if not _verify_passcode(form.get("passcode", ""), store.passcode_hash):
                     login_guard.record_failure(ip)
@@ -1318,8 +1319,11 @@ button{{background:#111;color:#fff;border:0;cursor:pointer}}</style></head>
                     q["state"] = params["state"]
                 sep = "&" if "?" in params["redirect_uri"] else "?"
                 loc = params["redirect_uri"] + sep + urllib.parse.urlencode(q)
+                loc_html = html.escape(loc)
+                loc_js = json.dumps(loc).replace("</", "<\\/")
                 store.audit({"event": "oauth_code_issued", "ip": ip, "client_id": params["client_id"]})
-                self._send_bytes(302, b"", "text/plain", {"Location": loc})
+                bridge = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={loc_html}"><title>授权成功</title></head><body><h2>授权成功</h2><p><a href="{loc_html}">点击返回客户端</a></p><script>window.location.replace({loc_js});</script></body></html>""".encode("utf-8")
+                self._send_bytes(200, bridge, "text/html; charset=utf-8", {"Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'"})
                 return
             if path == "/token":
                 ctype = self.headers.get("Content-Type", "")

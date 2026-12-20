@@ -13,7 +13,7 @@ use std::time::Instant;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64_STD;
@@ -209,6 +209,8 @@ async fn authorize_get(
         return security_headers((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "server_error" }))).into_response());
     };
 
+    let csp = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'";
+
     let page = format!(
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -223,6 +225,7 @@ h2{{margin-top:0}}
 code{{background:#f0ece1;padding:2px 5px;word-break:break-all;font-size:13px}}
 input,button{{width:100%;box-sizing:border-box;padding:11px;margin-top:12px;font-size:15px;border:2px solid #111}}
 button{{background:#111;color:#fff;cursor:pointer;font-weight:600}}
+button:disabled{{opacity:.6;cursor:wait}}
 </style>
 </head>
 <body>
@@ -231,7 +234,7 @@ button{{background:#111;color:#fff;cursor:pointer;font-weight:600}}
 <p>客户端：<strong>{}</strong></p>
 <p>回调地址：<code>{}</code></p>
 <p>权限范围：<code>{}</code></p>
-<form method="POST" action="/authorize">
+<form method="POST" action="/authorize" onsubmit="var b=this.querySelector('button');if(b){{b.disabled=true;b.textContent='正在跳转回客户端...';}}">
 <input type="hidden" name="csrf" value="{}">
 <label>主人口令：<input type="password" name="passcode" required autofocus autocomplete="current-password"></label>
 <button type="submit">确认授权</button>
@@ -245,10 +248,9 @@ button{{background:#111;color:#fff;cursor:pointer;font-weight:600}}
         html_escape(&csrf),
     );
     let mut resp = Html(page).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"),
-    );
+    if let Ok(hv) = HeaderValue::from_str(&csp) {
+        resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, hv);
+    }
     security_headers(resp)
 }
 
@@ -266,7 +268,18 @@ async fn authorize_post(
     let csrf = form.get("csrf").map(String::as_str).unwrap_or("");
     let passcode = form.get("passcode").map(String::as_str).unwrap_or("");
     let Ok(Some(payload)) = st.store.consume_csrf(csrf) else {
-        return security_headers((StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_csrf" }))).into_response());
+        let mut resp = (
+            StatusCode::BAD_REQUEST,
+            Html(
+                r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权会话已失效</title><style>body{font-family:system-ui,sans-serif;max-width:460px;margin:48px auto;padding:0 16px;background:#f7f5ef;color:#111}.card{background:#fff;border:2px solid #111;padding:24px;box-shadow:5px 5px 0 #111}</style></head><body><div class="card"><h2>授权页面已提交或已过期</h2><p>请关闭此页，回到 Gemini 重新点击连接并输入口令（避免双击或刷新提交页）。</p></div></body></html>"#,
+            ),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+        );
+        return security_headers(resp);
     };
     if !st.store.verify_passcode(passcode) {
         st.login_guard.record_failure(&ip);
@@ -289,8 +302,44 @@ async fn authorize_post(
     }
     let sep = if payload.redirect_uri.contains('?') { '&' } else { '?' };
     let location = format!("{}{sep}{}", payload.redirect_uri, serializer.finish());
+    let loc_html = html_escape(&location);
+    let loc_js = serde_json::to_string(&location)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace("</", "<\\/");
     st.audit.write(json!({ "event": "oauth_code_issued", "ip": ip, "client_id": payload.client_id }));
-    security_headers(Redirect::to(&location).into_response())
+    // Return a 200 HTML redirect bridge instead of a 302/303 to avoid Chromium CSP3
+    // `form-action` blocking multi-hop cross-origin OAuth redirects and to replace
+    // the POST entry in browser history so Back/Reload cannot trigger `invalid_csrf`.
+    let bridge = format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="0;url={loc_html}">
+<title>授权成功，正在返回...</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;max-width:460px;margin:48px auto;padding:0 16px;background:#f7f5ef;color:#111}}
+.card{{background:#fff;border:2px solid #111;padding:24px;box-shadow:5px 5px 0 #111}}
+a{{display:inline-block;margin-top:12px;padding:10px 16px;background:#111;color:#fff;text-decoration:none;font-weight:600}}
+</style>
+</head>
+<body>
+<div class="card">
+<h2>授权成功</h2>
+<p>正在自动返回客户端完成绑定…</p>
+<a href="{loc_html}">如果未自动跳转，请点击这里返回</a>
+</div>
+<script>window.location.replace({loc_js});</script>
+</body>
+</html>"#
+    );
+    let mut resp = Html(bridge).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"),
+    );
+    security_headers(resp)
 }
 
 async fn token_endpoint(
@@ -704,12 +753,68 @@ mod tests {
         .unwrap();
         assert_eq!(cfg_block["result"]["isError"], true);
 
-        // PKCE S256 verification sanity check
+        // Verify GET /authorize CSP allows redirecting to registered external OAuth callback origin.
+        let reg_req = Request::builder()
+            .method("POST")
+            .uri("/register")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
+            .body(Body::from(
+                r#"{"client_name":"Google","redirect_uris":["https://oauth-redirect.googleusercontent.com/r/test"],"token_endpoint_auth_method":"none"}"#,
+            ))
+            .unwrap();
+        let reg_resp = app.clone().oneshot(reg_req).await.unwrap();
+        assert_eq!(reg_resp.status(), StatusCode::CREATED);
+        let reg_bytes = reg_resp.into_body().collect().await.unwrap().to_bytes();
+        let reg_v: Value = serde_json::from_slice(&reg_bytes).unwrap();
+        let cid = reg_v["client_id"].as_str().unwrap();
+
         let verifier = "a".repeat(50);
-        use sha2::{Digest, Sha256};
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use sha2::{Digest, Sha256};
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         assert!(crate::oauth::verify_pkce_s256(&verifier, &challenge));
         assert!(!crate::oauth::verify_pkce_s256(&"b".repeat(50), &challenge));
+
+        let auth_uri = format!(
+            "/authorize?client_id={cid}&redirect_uri=https%3A%2F%2Foauth-redirect.googleusercontent.com%2Fr%2Ftest&response_type=code&code_challenge={challenge}&code_challenge_method=S256"
+        );
+        let auth_resp = app
+            .clone()
+            .oneshot(Request::builder().method("GET").uri(&auth_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::OK);
+        let csp = auth_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("form-action 'self'"));
+        let auth_html = String::from_utf8(auth_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        let marker = "name=\"csrf\" value=\"";
+        let start = auth_html.find(marker).unwrap() + marker.len();
+        let end = start + auth_html[start..].find('"').unwrap();
+        let csrf = &auth_html[start..end];
+
+        let post_body = format!("csrf={csrf}&passcode=test-pass");
+        let post_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/authorize")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))))
+                    .body(Body::from(post_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let bridge_html = String::from_utf8(post_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(bridge_html.contains("https://oauth-redirect.googleusercontent.com/r/test?code="));
+        assert!(bridge_html.contains("window.location.replace("));
     }
 }
