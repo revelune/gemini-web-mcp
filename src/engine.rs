@@ -4,10 +4,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Result};
+use chrono::Utc;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tar::{Builder, Header};
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::oauth::OAuthStore;
@@ -670,5 +676,215 @@ pub fn fast_verify(cfg: &Config, store: &OAuthStore, args: &Value) -> Result<Val
     Ok(json!({
         "ok": all_ok,
         "results": results,
+    }))
+}
+
+pub fn three_hop_review_pack(cfg: &Config, args: &Value) -> Result<String> {
+    let repo = resolve_repo(cfg, args.get("repo_dir").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let max_chars = args
+        .get("max_chars")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(cfg.max_output_chars)
+        .min(cfg.max_output_chars);
+    let base_ref = match args
+        .get("base_ref")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(r) => Some(sanitize_check_arg(r)?),
+        None => None,
+    };
+
+    let mut name_cmd = Command::new("git");
+    name_cmd.args(["--no-pager", "diff", "--name-only"]).current_dir(&repo);
+    let mut diff_cmd = Command::new("git");
+    diff_cmd
+        .args(["--no-pager", "diff", "--no-ext-diff"])
+        .current_dir(&repo);
+    if let Some(ref r) = base_ref {
+        name_cmd.arg(r);
+        diff_cmd.arg(r);
+    }
+
+    let mut changed: Vec<String> = name_cmd
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut diff_text = diff_cmd
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+
+    if changed.is_empty() && base_ref.is_none() {
+        changed = Command::new("git")
+            .args(["--no-pager", "diff", "--staged", "--name-only"])
+            .current_dir(&repo)
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        diff_text = Command::new("git")
+            .args(["--no-pager", "diff", "--no-ext-diff", "--staged"])
+            .current_dir(&repo)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+    }
+
+    // Filter out any sensitive paths from review pack output.
+    changed.retain(|p| !is_sensitive_rel(p, false));
+
+    let stems: Vec<String> = changed
+        .iter()
+        .filter_map(|f| Path::new(f).file_stem().and_then(|s| s.to_str()))
+        .filter(|s| s.len() >= 3 && *s != "__init__" && *s != "mod" && *s != "index")
+        .take(15)
+        .map(regex::escape)
+        .collect();
+
+    let mut related: Vec<String> = Vec::new();
+    if !stems.is_empty() {
+        let pat = Regex::new(&format!(r"\b(?:{})\b", stems.join("|")))?;
+        for fp in iter_repo_files(cfg, &repo, &[]) {
+            let rel = fp
+                .strip_prefix(&repo)
+                .unwrap_or(&fp)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if changed.iter().any(|c| c == &rel) {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&fp) {
+                if pat.is_match(&content) {
+                    related.push(rel);
+                    if related.len() >= 40 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let audit = if changed.is_empty() {
+        String::new()
+    } else {
+        audit_pack(
+            cfg,
+            &json!({
+                "repo_dir": args.get("repo_dir").and_then(|v| v.as_str()).unwrap_or(""),
+                "targets": changed,
+                "max_chars": 6000,
+            }),
+        )
+        .unwrap_or_default()
+    };
+
+    let repo_name = repo.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
+    let changed_md = if changed.is_empty() {
+        "(none)".to_string()
+    } else {
+        changed.iter().take(30).map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")
+    };
+    let related_md = if related.is_empty() {
+        "(none)".to_string()
+    } else {
+        related.iter().take(30).map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", ")
+    };
+    let diff_cap = (max_chars / 2).max(4000);
+    let out = format!(
+        "# 3-Hop Review Pack ({repo_name})\nChanged files ({}): {changed_md}\n1-hop related files ({}): {related_md}\n\n{}\n\n## Git Diff\n```diff\n{}\n```",
+        changed.len(),
+        related.len(),
+        if audit.is_empty() { "## Static Audit\n- (no changed files)".to_string() } else { audit },
+        truncate_text(if diff_text.trim().is_empty() { "(no diff)" } else { diff_text.trim() }, diff_cap),
+    );
+    Ok(truncate_text(&out, max_chars))
+}
+
+pub fn snapshot_pack(cfg: &Config, store: &OAuthStore, args: &Value) -> Result<Value> {
+    let repo = resolve_repo(cfg, args.get("repo_dir").and_then(|v| v.as_str()).unwrap_or(""))?;
+    let scopes: Vec<String> = args
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let max_files = args
+        .get("max_files")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(400)
+        .clamp(1, 500);
+
+    let files = iter_repo_files(cfg, &repo, &scopes);
+    let snap_dir = store.state_dir.join("snapshots");
+    fs::create_dir_all(&snap_dir)?;
+
+    let mut archive_buf: Vec<u8> = Vec::new();
+    let mut packed = 0usize;
+    let mut raw_bytes = 0usize;
+    const MAX_RAW_BYTES: usize = 20 * 1024 * 1024;
+    let repo_prefix = repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
+
+    {
+        let gz = GzEncoder::new(&mut archive_buf, Compression::default());
+        let mut tar_builder = Builder::new(gz);
+        for fp in files.iter().take(max_files) {
+            let Ok(rel) = fp.strip_prefix(&repo) else {
+                continue;
+            };
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if is_sensitive_rel(&rel_s, false) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(fp) else {
+                continue;
+            };
+            if raw_bytes + bytes.len() > MAX_RAW_BYTES {
+                break;
+            }
+            let mut hdr = Header::new_gnu();
+            hdr.set_size(bytes.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            hdr.set_mtime(0); // Deterministic archive output
+            hdr.set_cksum();
+            let entry_path = format!("{repo_prefix}/{rel_s}");
+            tar_builder.append_data(&mut hdr, entry_path, bytes.as_slice())?;
+            raw_bytes += bytes.len();
+            packed += 1;
+        }
+        let gz = tar_builder.into_inner()?;
+        let _ = gz.finish()?;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&archive_buf);
+    let sha = hex::encode(hasher.finalize());
+    let snap_id = format!("snap_{}_{}", Utc::now().format("%Y%m%d_%H%M%S"), &Uuid::new_v4().simple().to_string()[..6]);
+    let out_path = snap_dir.join(format!("{snap_id}.tar.gz"));
+    fs::write(&out_path, &archive_buf)?;
+
+    Ok(json!({
+        "ok": true,
+        "snapshot_id": snap_id,
+        "path": out_path.display().to_string(),
+        "sha256": sha,
+        "files_packed": packed,
+        "raw_bytes": raw_bytes,
+        "compressed_bytes": archive_buf.len(),
     }))
 }

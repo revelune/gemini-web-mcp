@@ -111,6 +111,32 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
             "annotations": ro,
         }),
         json!({
+            "name": "dev_3hop_review_pack",
+            "description": "Build a compact 3-hop diff review pack (changed files + 1-hop related files + static audit + git diff) ready for cold-start @verifier review.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_ref": { "type": "string" },
+                    "repo_dir": { "type": "string" },
+                    "max_chars": { "type": "integer" }
+                }
+            },
+            "annotations": ro,
+        }),
+        json!({
+            "name": "dev_snapshot_pack",
+            "description": "Create a deterministic mtime=0 .tar.gz source snapshot outside the workspace (excluding .git, secrets, and build artifacts) with SHA-256.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "max_files": { "type": "integer" },
+                    "repo_dir": { "type": "string" }
+                }
+            },
+            "annotations": ro,
+        }),
+        json!({
             "name": "swarm_status",
             "description": "List active swarms (omit swarm_id) or inspect a swarm room's roster, owned files, frozen contracts, and recent BOARD.md feed.",
             "inputSchema": {
@@ -346,6 +372,8 @@ fn dispatch_sync_tool(
         "dev_pack_slices" => engine::pack_slices(cfg, args),
         "dev_trace_symbol" => engine::trace_symbol(cfg, args),
         "dev_git_safe_diff" => engine::git_safe_diff(cfg, args),
+        "dev_3hop_review_pack" => engine::three_hop_review_pack(cfg, args),
+        "dev_snapshot_pack" => return to_tool_result(engine::snapshot_pack(cfg, store, args)),
         "dev_debt_scan" => return to_tool_result(engine::debt_scan(cfg, args)),
         "swarm_status" => return to_tool_result(swarm.status(args)),
         "swarm_monitor" => return to_tool_result(swarm.monitor(args)),

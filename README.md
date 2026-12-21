@@ -30,9 +30,15 @@ Secure **Streamable HTTP MCP server** ported from the core engine ideas of [`aii
 | `dev_ast_patch` | `mcp:write` | Write | Atomic multi-file write / zero-line-number hunk patch with backup & Python syntax check |
 | `dev_fast_verify` | `mcp:verify` | Exec | Allowlisted checks (`py_compile`, `unittest`, `pytest`, `git_status`, `git_diff_stat`, `debt_scan`, `check_docs`, plus `$STATE_DIR/trusted_checks.json`) |
 
-## Swarm Mode (v0.2.0)
+## Swarm Mode & Ported DevKit Assets (v0.3.0)
 
-Adds a **cross-agent shared Swarm engine** (10 new tools, 18 total) so **Gemini Web**, local agents (e.g. `@antigravity` via `scripts/swarm_cli.py`), and optional parallel API workers share the same board, contracts, and file locks:
+Includes **20 MCP tools** (10 core + 10 swarm), plus **13 adapted generic skills**, **6 reference cards**, and **5 deterministic Python 3.9+ offline scripts** under `skills/` (ported and de-macOS'd from `aiignite/gemini-desktop-devkit`):
+
+- New core MCP tools: `dev_3hop_review_pack` (compact diff + 1-hop related files + static audit) and `dev_snapshot_pack` (deterministic `mtime=0` `.tar.gz` snapshot outside workspace with SHA-256)
+- Ready-to-paste Gemini Web Gems: `docs/GEMS_PACK.md` (4 consolidated Gems) & `docs/GEMINI_WEB_SWARM_PROMPT.md`
+- Offline cached scripts (`skills/`): `_cache_store.py`, `_ast_probes.py`, `freeze_signatures.py`, `build_3hop_review_pack.py`, `pack_repo_snapshot.py`
+
+### Swarm Tools
 
 - `swarm_init` / `swarm_status` / `swarm_monitor` / `swarm_close` (refuses closing until every worker is approved by `@verifier`)
 - `swarm_register` (strict disjoint `owned_files` collision checking)

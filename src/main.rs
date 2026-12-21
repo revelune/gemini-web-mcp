@@ -658,7 +658,7 @@ mod tests {
             .unwrap()
             .contains("oauth-protected-resource"));
 
-        // tools/list returns 18 tools with honest annotations (8 core + 10 swarm)
+        // tools/list returns 20 tools with honest annotations (10 core + 10 swarm)
         let req = Request::builder()
             .method("POST")
             .uri("/mcp")
@@ -672,7 +672,7 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 20);
 
         let rpc = |scope: &'static str, msg: Value| {
             let st_c = st.clone();
@@ -881,6 +881,31 @@ mod tests {
         .await;
         assert_eq!(pending["result"]["isError"], false);
         assert!(pending["result"]["content"][0]["text"].as_str().unwrap().contains("\"status\": \"pending\""));
+
+        // Snapshot pack excludes .env and produces deterministic tar.gz outside workspace.
+        let snap1 = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": { "name": "dev_snapshot_pack", "arguments": {} } }),
+        )
+        .await;
+        let snap2 = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": { "name": "dev_snapshot_pack", "arguments": {} } }),
+        )
+        .await;
+        assert_eq!(snap1["result"]["isError"], false);
+        let sv1: Value = serde_json::from_str(snap1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let sv2: Value = serde_json::from_str(snap2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sv1["sha256"], sv2["sha256"]);
+
+        // 3-hop review pack succeeds cleanly even outside a git repo.
+        let rp = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": { "name": "dev_3hop_review_pack", "arguments": {} } }),
+        )
+        .await;
+        assert_eq!(rp["result"]["isError"], false);
+        assert!(rp["result"]["content"][0]["text"].as_str().unwrap().contains("3-Hop Review Pack"));
 
         // Dispatch gracefully stages bundles when no API key is configured
         let disp = rpc(
