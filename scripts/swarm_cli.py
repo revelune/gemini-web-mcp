@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 import urllib.request
 
 
@@ -104,6 +105,10 @@ def main() -> int:
     p_wait.add_argument("--for-handle", default="")
     p_wait.add_argument("--timeout", type=int, default=25)
 
+    p_watch = sub.add_parser("watch")
+    p_watch.add_argument("swarm_id", nargs="?", default="")
+    p_watch.add_argument("--interval", type=float, default=2.0)
+
     p_cls = sub.add_parser("close")
     p_cls.add_argument("--swarm", required=True)
     p_cls.add_argument("--summary", default="Swarm completed and verified.")
@@ -174,6 +179,8 @@ def main() -> int:
         if args.for_handle:
             payload["for_handle"] = args.for_handle
         res = call_mcp(url, token, "swarm_wait_for_update", payload)
+    elif args.cmd == "watch":
+        return watch_swarm(url, token, args.swarm_id, max(0.5, args.interval))
     else:
         res = call_mcp(
             url,
@@ -185,6 +192,44 @@ def main() -> int:
     for blk in res.get("content", []):
         print(blk.get("text", ""))
     return 1 if res.get("isError") else 0
+
+
+def _parse_mcp_json(res: dict) -> dict:
+    for blk in res.get("content", []):
+        txt = blk.get("text", "")
+        if txt:
+            return json.loads(txt)
+    return {}
+
+
+def watch_swarm(url: str, token: str, swarm_id: str, interval: float) -> int:
+    if not swarm_id:
+        listing = _parse_mcp_json(call_mcp(url, token, "swarm_status", {}))
+        swarms = listing.get("swarms") or []
+        if not swarms:
+            print("No swarm rooms found.", file=sys.stderr)
+            return 1
+        active = [s for s in swarms if s.get("status") == "active"]
+        swarm_id = (active[0] if active else swarms[0])["swarm_id"]
+
+    last_id = 0
+    printed_header = False
+    try:
+        while True:
+            data = _parse_mcp_json(call_mcp(url, token, "swarm_status", {"swarm_id": swarm_id}))
+            if not printed_header:
+                print(f"=== Swarm: {data.get('title', swarm_id)} ({data.get('repo_dir', '.')}) [{data.get('status')}] ===")
+                printed_header = True
+            for p in data.get("recent_posts") or []:
+                pid = int(p.get("post_id", 0))
+                if pid > last_id:
+                    ts = str(p.get("ts", ""))[11:19]
+                    to_s = ",".join(p.get("to") or ["@all"])
+                    print(f"[{ts}] #{pid} {p.get('from')} -> {to_s} [{p.get('tag')}]: {p.get('message')}", flush=True)
+                    last_id = pid
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
 
 
 if __name__ == "__main__":

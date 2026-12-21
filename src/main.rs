@@ -5,6 +5,7 @@ mod oauth;
 mod patch;
 mod security;
 mod swarm;
+mod swarm_ui;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -28,17 +29,19 @@ use crate::config::Config;
 use crate::oauth::{CsrfPayload, OAuthStore};
 use crate::security::{html_escape, AuditLog, LoginGuard, RateLimiter};
 use crate::swarm::SwarmStore;
+use crate::swarm_ui::UiSessionStore;
 
-struct AppState {
-    cfg: Arc<Config>,
-    store: Arc<OAuthStore>,
-    swarm: Arc<SwarmStore>,
-    limiter: RateLimiter,
-    login_guard: LoginGuard,
-    audit: AuditLog,
+pub(crate) struct AppState {
+    pub(crate) cfg: Arc<Config>,
+    pub(crate) store: Arc<OAuthStore>,
+    pub(crate) swarm: Arc<SwarmStore>,
+    pub(crate) ui_sessions: UiSessionStore,
+    pub(crate) limiter: RateLimiter,
+    pub(crate) login_guard: LoginGuard,
+    pub(crate) audit: AuditLog,
 }
 
-fn security_headers(mut resp: Response) -> Response {
+pub(crate) fn security_headers(mut resp: Response) -> Response {
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
@@ -49,7 +52,7 @@ fn security_headers(mut resp: Response) -> Response {
     resp
 }
 
-fn client_ip(headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
     if let Some(cf) = headers
         .get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
@@ -62,7 +65,7 @@ fn client_ip(headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let rest = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?;
     Some(rest.trim())
@@ -94,7 +97,7 @@ fn parse_basic_auth(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     }
 }
 
-fn parse_kv_body(headers: &HeaderMap, body: &Bytes) -> HashMap<String, String> {
+pub(crate) fn parse_kv_body(headers: &HeaderMap, body: &Bytes) -> HashMap<String, String> {
     let ctype = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -521,6 +524,12 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/token", post(token_endpoint))
         .route("/revoke", post(revoke_endpoint))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete).options(mcp_options))
+        .route("/ui/swarms", get(swarm_ui::ui_swarms_page))
+        .route("/ui/login", post(swarm_ui::ui_login_post))
+        .route("/ui/logout", post(swarm_ui::ui_logout_post))
+        .route("/api/swarms", get(swarm_ui::api_swarms_list))
+        .route("/api/swarms/{swarm_id}", get(swarm_ui::api_swarm_detail))
+        .route("/api/swarms/{swarm_id}/post", post(swarm_ui::api_swarm_post))
         .layer(RequestBodyLimitLayer::new(body_limit))
         .with_state(state)
 }
@@ -546,6 +555,7 @@ async fn main() -> anyhow::Result<()> {
         cfg,
         store,
         swarm,
+        ui_sessions: UiSessionStore::new(),
         limiter,
         login_guard,
         audit,
@@ -621,6 +631,7 @@ mod tests {
             cfg,
             store,
             swarm,
+            ui_sessions: UiSessionStore::new(),
             limiter: RateLimiter::new(120),
             login_guard: LoginGuard::new(3, 60),
             audit,
