@@ -658,7 +658,7 @@ mod tests {
             .unwrap()
             .contains("oauth-protected-resource"));
 
-        // tools/list returns 17 tools with honest annotations (8 core + 9 swarm)
+        // tools/list returns 18 tools with honest annotations (8 core + 10 swarm)
         let req = Request::builder()
             .method("POST")
             .uri("/mcp")
@@ -672,7 +672,7 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
 
         let rpc = |scope: &'static str, msg: Value| {
             let st_c = st.clone();
@@ -844,6 +844,43 @@ mod tests {
         )
         .await;
         assert_eq!(ok_close["result"]["isError"], false);
+
+        // Long-poll relay wakes up immediately on matching post and times out cleanly when idle.
+        let lp_sw = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": { "name": "swarm_init", "arguments": { "swarm_id": "demo_wait", "title": "Wait Relay" } } }),
+        )
+        .await;
+        assert_eq!(lp_sw["result"]["isError"], false);
+
+        let st_bg = st.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let _ = st_bg.swarm.post(&json!({
+                "swarm_id": "demo_wait",
+                "sender": "@antigravity",
+                "to": ["@gemini-web"],
+                "tag": "ready-for-review",
+                "message": "done for @gemini-web"
+            }));
+        });
+        let t_wait = std::time::Instant::now();
+        let woken = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": { "name": "swarm_wait_for_update", "arguments": { "swarm_id": "demo_wait", "since_post_id": 1, "for_handle": "@gemini-web", "timeout_secs": 5 } } }),
+        )
+        .await;
+        assert!(t_wait.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(woken["result"]["isError"], false);
+        assert!(woken["result"]["content"][0]["text"].as_str().unwrap().contains("\"status\": \"updated\""));
+
+        let pending = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": { "name": "swarm_wait_for_update", "arguments": { "swarm_id": "demo_wait", "since_post_id": 2, "for_handle": "@gemini-web", "timeout_secs": 1 } } }),
+        )
+        .await;
+        assert_eq!(pending["result"]["isError"], false);
+        assert!(pending["result"]["content"][0]["text"].as_str().unwrap().contains("\"status\": \"pending\""));
 
         // Dispatch gracefully stages bundles when no API key is configured
         let disp = rpc(

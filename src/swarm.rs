@@ -8,6 +8,7 @@ use chrono::Utc;
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -20,6 +21,7 @@ use crate::security::{resolve_repo, safe_path, truncate_text};
 pub struct SwarmStore {
     conn: Mutex<Connection>,
     swarms_dir: PathBuf,
+    notify: Notify,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +172,7 @@ impl SwarmStore {
         Ok(Self {
             conn: Mutex::new(conn),
             swarms_dir,
+            notify: Notify::new(),
         })
     }
 
@@ -375,6 +378,7 @@ impl SwarmStore {
         }
 
         self.render_board_locked(conn, swarm_id)?;
+        self.notify.notify_waiters();
         Ok(json!({
             "post_id": next_id,
             "ts": ts,
@@ -995,6 +999,150 @@ impl SwarmStore {
             "closed_at": now,
             "forced": force && !unapproved.is_empty(),
         }))
+    }
+
+    fn query_updates(
+        &self,
+        swarm_id: &str,
+        since_post_id: i64,
+        for_handle: Option<&str>,
+    ) -> Result<(String, i64, Vec<Value>, Vec<Value>)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let swarm_status: String = conn
+            .query_row(
+                "SELECT status FROM swarms WHERE swarm_id = ?1",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("swarm not found: {swarm_id}"))?;
+
+        let latest_id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(post_id), 0) FROM swarm_posts WHERE swarm_id = ?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT post_id, ts, sender, to_json, tag, message
+             FROM swarm_posts WHERE swarm_id = ?1 AND post_id > ?2 ORDER BY post_id ASC LIMIT 30",
+        )?;
+        let posts: Vec<Value> = stmt
+            .query_map(params![swarm_id, since_post_id], |r| {
+                let to_list: Vec<String> =
+                    serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    to_list,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .flatten()
+            .filter(|(_, _, sender, to_list, tag, _)| match for_handle {
+                None => true,
+                Some(h) => {
+                    if tag == "closed" {
+                        return true;
+                    }
+                    sender != h && to_list.iter().any(|t| t == h || t == "@all")
+                }
+            })
+            .map(|(post_id, ts, sender, to_list, tag, message)| {
+                json!({
+                    "post_id": post_id,
+                    "ts": ts,
+                    "from": sender,
+                    "to": to_list,
+                    "tag": tag,
+                    "message": message,
+                })
+            })
+            .collect();
+
+        let mut m_stmt = conn.prepare(
+            "SELECT handle, role, state, last_post_id FROM swarm_members WHERE swarm_id = ?1 ORDER BY role, handle",
+        )?;
+        let members: Vec<Value> = m_stmt
+            .query_map(params![swarm_id], |r| {
+                Ok(json!({
+                    "handle": r.get::<_, String>(0)?,
+                    "role": r.get::<_, String>(1)?,
+                    "state": r.get::<_, String>(2)?,
+                    "last_post_id": r.get::<_, i64>(3)?,
+                }))
+            })?
+            .flatten()
+            .collect();
+
+        Ok((swarm_status, latest_id, posts, members))
+    }
+
+    pub async fn wait_for_update(&self, args: &Value) -> Result<Value> {
+        let swarm_id = valid_swarm_id(args.get("swarm_id").and_then(|v| v.as_str()).unwrap_or(""))?;
+        let since_post_id = args
+            .get("since_post_id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
+        let for_handle = match args
+            .get("for_handle")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(h) => Some(norm_handle(h)?),
+            None => None,
+        };
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(25)
+            .clamp(1, 55);
+
+        let board_path = self.room_dir(&swarm_id).join("BOARD.md").display().to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let (swarm_status, latest_id, posts, members) =
+                self.query_updates(&swarm_id, since_post_id, for_handle.as_deref())?;
+            if !posts.is_empty() || swarm_status == "closed" {
+                return Ok(json!({
+                    "ok": true,
+                    "status": if posts.is_empty() { "closed" } else { "updated" },
+                    "swarm_id": swarm_id,
+                    "swarm_status": swarm_status,
+                    "since_post_id": since_post_id,
+                    "latest_post_id": latest_id,
+                    "posts": posts,
+                    "members": members,
+                    "board_path": board_path,
+                }));
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(json!({
+                    "ok": true,
+                    "status": "pending",
+                    "swarm_id": swarm_id,
+                    "swarm_status": swarm_status,
+                    "since_post_id": since_post_id,
+                    "latest_post_id": latest_id,
+                    "posts": [],
+                    "members": members,
+                    "message": "No matching updates before timeout; call swarm_wait_for_update again to keep waiting.",
+                    "board_path": board_path,
+                }));
+            }
+
+            let _ = tokio::time::timeout_at(deadline, notified).await;
+        }
     }
 
     pub async fn dispatch(

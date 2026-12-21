@@ -98,6 +98,12 @@ def main() -> int:
     p_mon = sub.add_parser("monitor")
     p_mon.add_argument("--swarm", required=True)
 
+    p_wait = sub.add_parser("wait")
+    p_wait.add_argument("--swarm", required=True)
+    p_wait.add_argument("--since", type=int, default=0)
+    p_wait.add_argument("--for-handle", default="")
+    p_wait.add_argument("--timeout", type=int, default=25)
+
     p_cls = sub.add_parser("close")
     p_cls.add_argument("--swarm", required=True)
     p_cls.add_argument("--summary", default="Swarm completed and verified.")
@@ -163,6 +169,11 @@ def main() -> int:
         )
     elif args.cmd == "monitor":
         res = call_mcp(url, token, "swarm_monitor", {"swarm_id": args.swarm})
+    elif args.cmd == "wait":
+        payload = {"swarm_id": args.swarm, "since_post_id": args.since, "timeout_secs": args.timeout}
+        if args.for_handle:
+            payload["for_handle"] = args.for_handle
+        res = call_mcp(url, token, "swarm_wait_for_update", payload)
     else:
         res = call_mcp(
             url,

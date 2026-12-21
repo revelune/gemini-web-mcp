@@ -133,6 +133,21 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
             },
             "annotations": ro,
         }),
+        json!({
+            "name": "swarm_wait_for_update",
+            "description": "Long-poll relay tool for Gemini Web Task Mode: waits up to timeout_secs (default 25, max 55) for new posts after since_post_id (optionally filtered to mentions of for_handle or @all) and returns immediately when @antigravity or another agent posts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "since_post_id": { "type": "integer" },
+                    "for_handle": { "type": "string" },
+                    "timeout_secs": { "type": "integer" }
+                },
+                "required": ["swarm_id"]
+            },
+            "annotations": ro,
+        }),
     ];
 
     if cfg.enable_write_tool {
@@ -487,6 +502,10 @@ async fn handle_single_async(
                     })),
                     false,
                 );
+            }
+            if name == "swarm_wait_for_update" {
+                let res = to_tool_result(swarm.wait_for_update(&args).await);
+                return (Some(json!({ "jsonrpc": "2.0", "id": id, "result": res })), false);
             }
             if name == "swarm_dispatch" {
                 let res = if !has_scope(scope, "mcp:write") {

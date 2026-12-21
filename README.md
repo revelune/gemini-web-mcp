@@ -32,13 +32,14 @@ Secure **Streamable HTTP MCP server** ported from the core engine ideas of [`aii
 
 ## Swarm Mode (v0.2.0)
 
-Adds a **cross-agent shared Swarm engine** (9 new tools, 17 total) so **Gemini Web**, local agents (e.g. `@antigravity` via `scripts/swarm_cli.py`), and optional parallel API workers share the same board, contracts, and file locks:
+Adds a **cross-agent shared Swarm engine** (10 new tools, 18 total) so **Gemini Web**, local agents (e.g. `@antigravity` via `scripts/swarm_cli.py`), and optional parallel API workers share the same board, contracts, and file locks:
 
 - `swarm_init` / `swarm_status` / `swarm_monitor` / `swarm_close` (refuses closing until every worker is approved by `@verifier`)
 - `swarm_register` (strict disjoint `owned_files` collision checking)
 - `swarm_freeze_contracts` (Wave 0.5 signature freeze into `CONTRACTS.md`)
 - `swarm_apply_batch` (enforces `owned_files` boundary, backs up files, auto-posts `ready-for-review` to `@verifier`)
 - `swarm_post` (enforces `Author != Reviewer`: blocks self-approval)
+- `swarm_wait_for_update` (long-poll relay tool powered by `tokio::sync::Notify`, wakes Gemini Web Task Mode immediately when another agent posts)
 - `swarm_dispatch` (optional concurrent OpenAI-compat / Anthropic API workers + cold-start `@verifier`; degrades cleanly to `bundle_staged_no_api_key` when no key is set)
 
 See `docs/GEMINI_WEB_SWARM_PROMPT.md` for a ready-to-paste Gemini Web Orchestrator Gem prompt.
