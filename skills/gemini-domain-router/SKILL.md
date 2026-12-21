@@ -16,7 +16,7 @@ Bridge Gemini Desktop Task mode to any repository's authoritative local skills, 
 
 1. **Discover Local Skills & Guardrails in One Zero-Popup Probe**:
    - Run offline `python3 <devkit>/engine/dev_turbo.py skills <keyword>` or `dev_turbo.py ctx <keyword>` (`RequiresNetworkAccess: false`) to enumerate matching `SKILL.md` files across `.claude/skills/`, `.cursor/skills/`, `.agents/skills/` (or custom `skill_roots` in `.gemini-devkit.json`).
-   - Check `.gemini-devkit.json` (`hooks.gate_cmds`, `guardrails`), `AGENTS.md` / `CLAUDE.md`, and `docs/spec-design-index.md` when present.
+   - Check `.gemini-devkit.json` (`hooks.gate_cmds`, `guardrails`), `AGENTS.md` / `CLAUDE.md`, and `<repo>/docs/spec-design-index.md` when present.
 2. **Load Selectively (Zero Context Bloat)**:
    - Read ONLY the 1–2 matched `SKILL.md` files (via `dev_pack_slices`) and the specific `references/` or `templates/` files relevant to the active task.
    - Never preload unrelated domain skills into the conversation.

@@ -652,6 +652,35 @@ def tool_design_pack(cfg: Config, args: dict[str, Any]) -> str:
     return _truncate("\n".join(parts), max_chars)
 
 
+def _is_inside_quotes(prefix: str, check_single: bool = True) -> bool:
+    in_double = False
+    in_single = False
+    escaped = False
+    for ch in prefix:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and (in_double or in_single):
+            escaped = True
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+        elif check_single and ch == "'" and not in_double:
+            in_single = not in_single
+    return in_double or in_single
+
+
+def _doc_path_exists(repo: pathlib.Path, doc_file: pathlib.Path, ref_path: str) -> bool:
+    if (repo / ref_path).exists():
+        return True
+    parent = doc_file.parent
+    if (parent / ref_path).exists():
+        return True
+    if parent.name == "references" and (parent.parent / ref_path).exists():
+        return True
+    return False
+
+
 def tool_audit_pack(cfg: Config, args: dict[str, Any]) -> str:
     repo = resolve_repo(cfg, str(args.get("repo_dir", "")))
     targets = [str(t) for t in (args.get("targets") or []) if str(t).strip()]
@@ -669,7 +698,7 @@ def tool_audit_pack(cfg: Config, args: dict[str, Any]) -> str:
         if fp.suffix == ".md":
             for m in MD_CODE_PATH_RE.finditer(text):
                 ref = m.group(1)
-                if not (repo / ref).exists():
+                if not _doc_path_exists(repo, fp, ref):
                     doc_issues.append(f"{rel}: MISSING_DOC_CODE_PATH `{ref}`")
         if fp.suffix == ".py":
             if "shell=True" in text:
@@ -779,9 +808,10 @@ def tool_debt_scan(cfg: Config, args: dict[str, Any]) -> dict[str, Any]:
             lines = fp.read_text("utf-8", errors="ignore").splitlines()
         except OSError:
             continue
+        check_single = fp.suffix.lower() != ".rs"
         for idx, ln in enumerate(lines, 1):
             m = DEBT_RE.search(ln)
-            if not m:
+            if not m or _is_inside_quotes(ln[: m.start()], check_single=check_single):
                 continue
             body = m.group(2).strip()
             has_trigger = bool(TRIGGER_RE.search(body))

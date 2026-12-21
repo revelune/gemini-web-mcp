@@ -207,6 +207,47 @@ pub fn design_pack(cfg: &Config, args: &Value) -> Result<String> {
     Ok(truncate_text(&parts.join("\n"), max_chars))
 }
 
+fn is_inside_quotes(prefix: &str, check_single: bool) -> bool {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in prefix.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_double || in_single) {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if check_single && ch == '\'' && !in_double {
+            in_single = !in_single;
+        }
+    }
+    in_double || in_single
+}
+
+fn doc_path_exists(repo: &Path, doc_file: &Path, ref_path: &str) -> bool {
+    if repo.join(ref_path).exists() {
+        return true;
+    }
+    if let Some(parent) = doc_file.parent() {
+        if parent.join(ref_path).exists() {
+            return true;
+        }
+        if parent.file_name().and_then(|n| n.to_str()) == Some("references") {
+            if let Some(skill_root) = parent.parent() {
+                if skill_root.join(ref_path).exists() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn debt_scan(cfg: &Config, args: &Value) -> Result<Value> {
     let repo = resolve_repo(cfg, args.get("repo_dir").and_then(|v| v.as_str()).unwrap_or(""))?;
     let paths: Vec<String> = args
@@ -225,8 +266,13 @@ pub fn debt_scan(cfg: &Config, args: &Value) -> Result<Value> {
         let Ok(text) = fs::read_to_string(&fp) else {
             continue;
         };
+        let check_single = fp.extension().and_then(|e| e.to_str()) != Some("rs");
         for (idx, line) in text.lines().enumerate() {
             if let Some(cap) = debt_re.captures(line) {
+                let start = cap.get(0).map(|m| m.start()).unwrap_or(0);
+                if is_inside_quotes(&line[..start], check_single) {
+                    continue;
+                }
                 let kind = cap[1].to_ascii_lowercase();
                 let body = cap[2].trim();
                 let has_trigger = trigger_re.is_match(body);
@@ -298,7 +344,7 @@ pub fn audit_pack(cfg: &Config, args: &Value) -> Result<String> {
             Some("md") => {
                 for cap in md_path_re.captures_iter(&text) {
                     let ref_path = &cap[1];
-                    if !ref_path.contains('*') && !repo.join(ref_path).exists() {
+                    if !ref_path.contains('*') && !doc_path_exists(&repo, fp, ref_path) {
                         doc_issues.push(format!("{rel}: MISSING_DOC_CODE_PATH `{ref_path}`"));
                     }
                 }
