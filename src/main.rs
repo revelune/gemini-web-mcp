@@ -4,6 +4,7 @@ mod mcp;
 mod oauth;
 mod patch;
 mod security;
+mod swarm;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -26,10 +27,12 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::oauth::{CsrfPayload, OAuthStore};
 use crate::security::{html_escape, AuditLog, LoginGuard, RateLimiter};
+use crate::swarm::SwarmStore;
 
 struct AppState {
-    cfg: Config,
-    store: OAuthStore,
+    cfg: Arc<Config>,
+    store: Arc<OAuthStore>,
+    swarm: Arc<SwarmStore>,
     limiter: RateLimiter,
     login_guard: LoginGuard,
     audit: AuditLog,
@@ -473,14 +476,14 @@ async fn mcp_post(
         None
     };
 
-    let st_bg = Arc::clone(&st);
-    let scope_bg = scope.clone();
-    let msg_bg = msg.clone();
-    let (resp_opt, is_init) = tokio::task::spawn_blocking(move || {
-        mcp::handle_rpc(&st_bg.cfg, &st_bg.store, &scope_bg, &msg_bg)
-    })
-    .await
-    .unwrap_or((None, false));
+    let (resp_opt, is_init) = mcp::handle_rpc_async(
+        Arc::clone(&st.cfg),
+        Arc::clone(&st.store),
+        Arc::clone(&st.swarm),
+        &scope,
+        &msg,
+    )
+    .await;
 
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     st.audit.write(json!({
@@ -524,25 +527,32 @@ fn build_router(state: Arc<AppState>) -> Router {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cfg = Config::from_env()?;
-    let store = OAuthStore::open(&cfg)?;
+    let cfg = Arc::new(Config::from_env()?);
+    let store = Arc::new(OAuthStore::open(&cfg)?);
+    let swarm = Arc::new(SwarmStore::open(&cfg)?);
     let audit = AuditLog::new(cfg.state_dir.join("audit.jsonl"));
     let limiter = RateLimiter::new(cfg.rate_limit_per_min);
     let login_guard = LoginGuard::new(5, 900);
     let bind = cfg.bind_addr.clone();
     let root_disp = cfg.allowed_root.display().to_string();
     let public_disp = cfg.public_base_url.clone();
+    let swarm_mode = if cfg.swarm_llm.is_some() {
+        "api_parallel"
+    } else {
+        "board_and_bundle"
+    };
 
     let state = Arc::new(AppState {
         cfg,
         store,
+        swarm,
         limiter,
         login_guard,
         audit,
     });
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    println!("gemini-web-mcp listening on http://{bind}/mcp (public={public_disp}, root={root_disp})");
+    println!("gemini-web-mcp v{} listening on http://{bind}/mcp (public={public_disp}, root={root_disp}, swarm={swarm_mode})", env!("CARGO_PKG_VERSION"));
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -601,12 +611,16 @@ mod tests {
                 "mcp:write".to_string(),
                 "mcp:verify".to_string(),
             ],
+            swarm_llm: None,
         };
-        let store = OAuthStore::open(&cfg).unwrap();
+        let cfg = Arc::new(cfg);
+        let store = Arc::new(OAuthStore::open(&cfg).unwrap());
+        let swarm = Arc::new(SwarmStore::open(&cfg).unwrap());
         let audit = AuditLog::new(state_dir.join("audit.jsonl"));
         let st = Arc::new(AppState {
             cfg,
             store,
+            swarm,
             limiter: RateLimiter::new(120),
             login_guard: LoginGuard::new(3, 60),
             audit,
@@ -644,7 +658,7 @@ mod tests {
             .unwrap()
             .contains("oauth-protected-resource"));
 
-        // tools/list returns 8 tools with honest annotations
+        // tools/list returns 17 tools with honest annotations (8 core + 9 swarm)
         let req = Request::builder()
             .method("POST")
             .uri("/mcp")
@@ -658,22 +672,35 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 17);
+
+        let rpc = |scope: &'static str, msg: Value| {
+            let st_c = st.clone();
+            async move {
+                mcp::handle_rpc_async(
+                    Arc::clone(&st_c.cfg),
+                    Arc::clone(&st_c.store),
+                    Arc::clone(&st_c.swarm),
+                    scope,
+                    &msg,
+                )
+                .await
+                .0
+                .unwrap()
+            }
+        };
 
         // Sensitive .env blocked
-        let denied = mcp::handle_rpc(
-            &st.cfg,
-            &st.store,
+        let denied = rpc(
             "mcp:read mcp:write mcp:verify",
-            &json!({
+            json!({
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
                 "params": { "name": "dev_pack_slices", "arguments": { "slices": [".env:1-5"] } }
             }),
         )
-        .0
-        .unwrap();
+        .await;
         assert_eq!(denied["result"]["isError"], true);
         assert!(denied["result"]["content"][0]["text"]
             .as_str()
@@ -681,27 +708,22 @@ mod tests {
             .contains("SECURITY_DENIED"));
 
         // Symlink escape blocked
-        let sym = mcp::handle_rpc(
-            &st.cfg,
-            &st.store,
+        let sym = rpc(
             "mcp:read",
-            &json!({
+            json!({
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
                 "params": { "name": "dev_pack_slices", "arguments": { "slices": ["evil_link.txt:1-2"] } }
             }),
         )
-        .0
-        .unwrap();
+        .await;
         assert_eq!(sym["result"]["isError"], true);
 
         // Patch denied without mcp:write scope
-        let no_scope = mcp::handle_rpc(
-            &st.cfg,
-            &st.store,
+        let no_scope = rpc(
             "mcp:read",
-            &json!({
+            json!({
                 "jsonrpc": "2.0",
                 "id": 5,
                 "method": "tools/call",
@@ -711,16 +733,13 @@ mod tests {
                 }
             }),
         )
-        .0
-        .unwrap();
+        .await;
         assert_eq!(no_scope["result"]["isError"], true);
 
         // Atomic patch works with mcp:write
-        let patched = mcp::handle_rpc(
-            &st.cfg,
-            &st.store,
+        let patched = rpc(
             "mcp:read mcp:write mcp:verify",
-            &json!({
+            json!({
                 "jsonrpc": "2.0",
                 "id": 6,
                 "method": "tools/call",
@@ -730,28 +749,110 @@ mod tests {
                 }
             }),
         )
-        .0
-        .unwrap();
+        .await;
         assert_eq!(patched["result"]["isError"], false);
         assert!(fs::read_to_string(st.cfg.allowed_root.join("src/app.py"))
             .unwrap()
             .contains("f'hello {name}'"));
 
         // Protected config write blocked
-        let cfg_block = mcp::handle_rpc(
-            &st.cfg,
-            &st.store,
+        let cfg_block = rpc(
             "mcp:read mcp:write mcp:verify",
-            &json!({
+            json!({
                 "jsonrpc": "2.0",
                 "id": 7,
                 "method": "tools/call",
                 "params": { "name": "dev_ast_patch", "arguments": { "edits": [{ "path": ".gemini-devkit.json", "content": "{}" }] } }
             }),
         )
-        .0
-        .unwrap();
+        .await;
         assert_eq!(cfg_block["result"]["isError"], true);
+
+        // Full Swarm Board + Disjoint Owned Files + Author != Reviewer + Bundle fallback test
+        let all_sc = "mcp:read mcp:write mcp:verify";
+        let sw = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": { "name": "swarm_init", "arguments": { "swarm_id": "demo_1", "title": "Demo Swarm" } } }),
+        )
+        .await;
+        assert_eq!(sw["result"]["isError"], false);
+
+        let r1 = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": "swarm_register", "arguments": { "swarm_id": "demo_1", "handle": "@antigravity", "role": "worker", "owned_files": ["src/app.py"] } } }),
+        )
+        .await;
+        assert_eq!(r1["result"]["isError"], false);
+
+        let r_clash = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": { "name": "swarm_register", "arguments": { "swarm_id": "demo_1", "handle": "@worker-b", "role": "worker", "owned_files": ["src"] } } }),
+        )
+        .await;
+        assert_eq!(r_clash["result"]["isError"], true);
+        assert!(r_clash["result"]["content"][0]["text"].as_str().unwrap().contains("OWNED_PATH_COLLISION"));
+
+        let r_ver = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": { "name": "swarm_register", "arguments": { "swarm_id": "demo_1", "handle": "@verifier", "role": "verifier" } } }),
+        )
+        .await;
+        assert_eq!(r_ver["result"]["isError"], false);
+
+        let bad_edit = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": { "name": "swarm_apply_batch", "arguments": { "swarm_id": "demo_1", "worker": "@antigravity", "edits": [{ "path": "README.md", "content": "nope" }] } } }),
+        )
+        .await;
+        assert_eq!(bad_edit["result"]["isError"], true);
+        assert!(bad_edit["result"]["content"][0]["text"].as_str().unwrap().contains("OWNED_PATH_VIOLATION"));
+
+        let good_edit = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": { "name": "swarm_apply_batch", "arguments": { "swarm_id": "demo_1", "worker": "@antigravity", "edits": [{ "path": "src/app.py", "hunks": [{ "old": "f'hello {name}'", "new": "f'swarm {name}'" }] }] } } }),
+        )
+        .await;
+        assert_eq!(good_edit["result"]["isError"], false);
+
+        // Self-approval blocked
+        let self_app = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": { "name": "swarm_post", "arguments": { "swarm_id": "demo_1", "sender": "@antigravity", "to": ["@antigravity"], "tag": "approved", "message": "looks good to me" } } }),
+        )
+        .await;
+        assert_eq!(self_app["result"]["isError"], true);
+
+        // Cannot close before approval
+        let early_close = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": { "name": "swarm_close", "arguments": { "swarm_id": "demo_1" } } }),
+        )
+        .await;
+        assert_eq!(early_close["result"]["isError"], true);
+
+        // Verifier approves -> close succeeds
+        let ok_app = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": { "name": "swarm_post", "arguments": { "swarm_id": "demo_1", "sender": "@verifier", "to": ["@antigravity"], "tag": "approved", "message": "VERDICT: APPROVED" } } }),
+        )
+        .await;
+        assert_eq!(ok_app["result"]["isError"], false);
+
+        let ok_close = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": { "name": "swarm_close", "arguments": { "swarm_id": "demo_1", "summary": "All green" } } }),
+        )
+        .await;
+        assert_eq!(ok_close["result"]["isError"], false);
+
+        // Dispatch gracefully stages bundles when no API key is configured
+        let disp = rpc(
+            all_sc,
+            json!({ "jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": { "name": "swarm_dispatch", "arguments": { "workers": [{ "name": "w1", "owned_files": ["README.md"], "instructions": "update doc" }] } } }),
+        )
+        .await;
+        assert_eq!(disp["result"]["isError"], false);
+        assert!(disp["result"]["content"][0]["text"].as_str().unwrap().contains("bundle_staged_no_api_key"));
 
         // Verify GET /authorize CSP allows redirecting to registered external OAuth callback origin.
         let reg_req = Request::builder()

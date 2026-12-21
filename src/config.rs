@@ -4,6 +4,17 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 
 #[derive(Clone, Debug)]
+pub struct SwarmLlmConfig {
+    pub provider: String, // "openai_compat" | "anthropic"
+    pub api_key: String,
+    pub base_url: String,
+    pub worker_model: String,
+    pub verifier_model: String,
+    pub max_workers: usize,
+    pub timeout_secs: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Config {
     pub bind_addr: String,
     pub public_base_url: String,
@@ -21,6 +32,7 @@ pub struct Config {
     pub enable_write_tool: bool,
     pub enable_verify_tool: bool,
     pub allowed_scopes: Vec<String>,
+    pub swarm_llm: Option<SwarmLlmConfig>,
 }
 
 fn env_bool(key: &str, default: bool) -> bool {
@@ -32,6 +44,110 @@ fn env_bool(key: &str, default: bool) -> bool {
 
 fn env_opt(key: &str) -> Option<String> {
     env::var(key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn resolve_swarm_llm() -> Option<SwarmLlmConfig> {
+    let max_workers = env_opt("SWARM_MAX_WORKERS")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(6)
+        .clamp(1, 8);
+    let timeout_secs = env_opt("SWARM_TIMEOUT_SECS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(180)
+        .clamp(15, 300);
+
+    let worker_override = env_opt("SWARM_WORKER_MODEL").or_else(|| env_opt("SWARM_MODEL"));
+    let verifier_override = env_opt("SWARM_VERIFIER_MODEL");
+
+    if let Some(api_key) = env_opt("SWARM_API_KEY") {
+        let provider = env_opt("SWARM_PROVIDER").unwrap_or_else(|| "openai_compat".to_string());
+        let base_url = env_opt("SWARM_BASE_URL").unwrap_or_else(|| {
+            if provider == "anthropic" {
+                "https://api.anthropic.com".to_string()
+            } else {
+                "https://api.openai.com/v1".to_string()
+            }
+        });
+        let worker_model = worker_override.unwrap_or_else(|| {
+            if provider == "anthropic" {
+                "claude-sonnet-4-20250514".to_string()
+            } else {
+                "gpt-4.1".to_string()
+            }
+        });
+        let verifier_model = verifier_override.unwrap_or_else(|| worker_model.clone());
+        return Some(SwarmLlmConfig {
+            provider,
+            api_key,
+            base_url,
+            worker_model,
+            verifier_model,
+            max_workers,
+            timeout_secs,
+        });
+    }
+
+    if let Some(api_key) = env_opt("GEMINI_API_KEY").or_else(|| env_opt("GOOGLE_API_KEY")) {
+        let worker_model = worker_override.unwrap_or_else(|| "gemini-2.5-pro".to_string());
+        let verifier_model = verifier_override.unwrap_or_else(|| worker_model.clone());
+        return Some(SwarmLlmConfig {
+            provider: "openai_compat".to_string(),
+            api_key,
+            base_url: env_opt("GEMINI_OPENAI_BASE_URL")
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta/openai".to_string()),
+            worker_model,
+            verifier_model,
+            max_workers,
+            timeout_secs,
+        });
+    }
+
+    if let Some(api_key) = env_opt("ANTHROPIC_API_KEY") {
+        let worker_model = worker_override.unwrap_or_else(|| "claude-sonnet-4-20250514".to_string());
+        let verifier_model = verifier_override.unwrap_or_else(|| worker_model.clone());
+        return Some(SwarmLlmConfig {
+            provider: "anthropic".to_string(),
+            api_key,
+            base_url: env_opt("ANTHROPIC_BASE_URL")
+                .unwrap_or_else(|| "https://api.anthropic.com".to_string()),
+            worker_model,
+            verifier_model,
+            max_workers,
+            timeout_secs,
+        });
+    }
+
+    if let Some(api_key) = env_opt("DEEPSEEK_API_KEY") {
+        let worker_model = worker_override.unwrap_or_else(|| "deepseek-chat".to_string());
+        let verifier_model = verifier_override.unwrap_or_else(|| worker_model.clone());
+        return Some(SwarmLlmConfig {
+            provider: "openai_compat".to_string(),
+            api_key,
+            base_url: env_opt("DEEPSEEK_BASE_URL")
+                .unwrap_or_else(|| "https://api.deepseek.com/v1".to_string()),
+            worker_model,
+            verifier_model,
+            max_workers,
+            timeout_secs,
+        });
+    }
+
+    if let Some(api_key) = env_opt("OPENAI_API_KEY") {
+        let worker_model = worker_override.unwrap_or_else(|| "gpt-4.1".to_string());
+        let verifier_model = verifier_override.unwrap_or_else(|| worker_model.clone());
+        return Some(SwarmLlmConfig {
+            provider: "openai_compat".to_string(),
+            api_key,
+            base_url: env_opt("OPENAI_BASE_URL")
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+            worker_model,
+            verifier_model,
+            max_workers,
+            timeout_secs,
+        });
+    }
+
+    None
 }
 
 impl Config {
@@ -120,6 +236,7 @@ impl Config {
             enable_write_tool,
             enable_verify_tool,
             allowed_scopes,
+            swarm_llm: resolve_swarm_llm(),
         })
     }
 

@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::engine;
 use crate::oauth::OAuthStore;
 use crate::patch;
+use crate::swarm::SwarmStore;
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -12,6 +15,12 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
+        "openWorldHint": false
+    });
+    let rw = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
         "openWorldHint": false
     });
     let mut specs = vec![
@@ -101,6 +110,29 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
             },
             "annotations": ro,
         }),
+        json!({
+            "name": "swarm_status",
+            "description": "List active swarms (omit swarm_id) or inspect a swarm room's roster, owned files, frozen contracts, and recent BOARD.md feed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" }
+                }
+            },
+            "annotations": ro,
+        }),
+        json!({
+            "name": "swarm_monitor",
+            "description": "Check whether all registered workers in a swarm room are approved by @verifier and whether any worker is blocked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" }
+                },
+                "required": ["swarm_id"]
+            },
+            "annotations": ro,
+        }),
     ];
 
     if cfg.enable_write_tool {
@@ -121,6 +153,123 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
                 "destructiveHint": true,
                 "idempotentHint": false,
                 "openWorldHint": false
+            }
+        }));
+        specs.push(json!({
+            "name": "swarm_init",
+            "description": "Create a shared multi-agent swarm room (SQLite + BOARD.md) that Gemini Web, @antigravity, and optional API workers can join together.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_dir": { "type": "string" },
+                    "title": { "type": "string" },
+                    "swarm_id": { "type": "string" }
+                }
+            },
+            "annotations": rw,
+        }));
+        specs.push(json!({
+            "name": "swarm_register",
+            "description": "Register @worker-*, @antigravity, @verifier, or @monitor in a swarm room with strict disjoint owned_files collision checking.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "handle": { "type": "string" },
+                    "role": { "type": "string", "enum": ["coordinator", "worker", "verifier", "monitor"] },
+                    "owned_files": { "type": "array", "items": { "type": "string" } },
+                    "acceptance": { "type": "string" }
+                },
+                "required": ["swarm_id", "handle"]
+            },
+            "annotations": rw,
+        }));
+        specs.push(json!({
+            "name": "swarm_freeze_contracts",
+            "description": "Freeze Wave 0.5 interface signatures from target files into CONTRACTS.md so parallel workers stay aligned.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "notes": { "type": "string" }
+                },
+                "required": ["swarm_id", "files"]
+            },
+            "annotations": rw,
+        }));
+        specs.push(json!({
+            "name": "swarm_apply_batch",
+            "description": "Apply edits on behalf of a registered worker; strictly rejects any file outside that worker's owned_files, backs up files, and posts ready-for-review to @verifier.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "worker": { "type": "string" },
+                    "edits": { "type": "array", "items": { "type": "object" } },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["swarm_id", "worker", "edits"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        }));
+        specs.push(json!({
+            "name": "swarm_post",
+            "description": "Post a message on the shared swarm BOARD.md. Enforces Author != Reviewer: only registered verifier/coordinator can post 'approved' or 'changes-requested', and self-approval is blocked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "sender": { "type": "string" },
+                    "to": { "type": "array", "items": { "type": "string" } },
+                    "tag": { "type": "string", "enum": ["update", "ready-for-review", "approved", "changes-requested", "blocked", "question"] },
+                    "message": { "type": "string" }
+                },
+                "required": ["swarm_id", "sender", "message"]
+            },
+            "annotations": rw,
+        }));
+        specs.push(json!({
+            "name": "swarm_close",
+            "description": "Close a swarm room. Refuses to close if any worker is not approved by @verifier (unless force=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "force": { "type": "boolean" }
+                },
+                "required": ["swarm_id"]
+            },
+            "annotations": rw,
+        }));
+        specs.push(json!({
+            "name": "swarm_dispatch",
+            "description": "Fan out N disjoint swarm workers concurrently (using server-configured OpenAI-compat or Anthropic API key), enforce owned_files, apply patches atomically, optionally run allowlisted verify_checks, and run cold-start @verifier review. Automatically degrades to bundle staging when no API key is configured.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "repo_dir": { "type": "string" },
+                    "contract_targets": { "type": "array", "items": { "type": "string" } },
+                    "workers": { "type": "array", "items": { "type": "object" } },
+                    "verify_checks": { "type": "array", "items": { "type": "string" } },
+                    "run_verifier": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["workers"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
             }
         }));
     }
@@ -153,56 +302,114 @@ fn has_scope(scope_str: &str, needed: &str) -> bool {
     scope_str.split_whitespace().any(|s| s == needed)
 }
 
-fn dispatch_tool(cfg: &Config, store: &OAuthStore, scope: &str, name: &str, args: &Value) -> Value {
-    let result = match name {
-        "dev_design_pack" => engine::design_pack(cfg, args).map(|t| (t, false)),
-        "dev_audit_pack" => engine::audit_pack(cfg, args).map(|t| (t, false)),
-        "dev_pack_slices" => engine::pack_slices(cfg, args).map(|t| (t, false)),
-        "dev_trace_symbol" => engine::trace_symbol(cfg, args).map(|t| (t, false)),
-        "dev_debt_scan" => engine::debt_scan(cfg, args)
-            .and_then(|v| Ok((serde_json::to_string_pretty(&v)?, false))),
-        "dev_git_safe_diff" => engine::git_safe_diff(cfg, args).map(|t| (t, false)),
+fn to_tool_result(res: anyhow::Result<Value>) -> Value {
+    match res {
+        Ok(v) => {
+            let is_err = v
+                .get("ok")
+                .and_then(|b| b.as_bool())
+                .map(|ok| !ok)
+                .unwrap_or(false);
+            let txt = serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string());
+            json!({ "content": [{ "type": "text", "text": txt }], "isError": is_err })
+        }
+        Err(e) => json!({ "content": [{ "type": "text", "text": e.to_string() }], "isError": true }),
+    }
+}
+
+fn dispatch_sync_tool(
+    cfg: &Config,
+    store: &OAuthStore,
+    swarm: &SwarmStore,
+    scope: &str,
+    name: &str,
+    args: &Value,
+) -> Value {
+    let text_res = match name {
+        "dev_design_pack" => engine::design_pack(cfg, args),
+        "dev_audit_pack" => engine::audit_pack(cfg, args),
+        "dev_pack_slices" => engine::pack_slices(cfg, args),
+        "dev_trace_symbol" => engine::trace_symbol(cfg, args),
+        "dev_git_safe_diff" => engine::git_safe_diff(cfg, args),
+        "dev_debt_scan" => return to_tool_result(engine::debt_scan(cfg, args)),
+        "swarm_status" => return to_tool_result(swarm.status(args)),
+        "swarm_monitor" => return to_tool_result(swarm.monitor(args)),
         "dev_ast_patch" => {
             if !has_scope(scope, "mcp:write") {
-                Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope"))
-            } else {
-                patch::apply_edits(cfg, store, args).and_then(|v| {
-                    let is_err = !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-                    Ok((serde_json::to_string_pretty(&v)?, is_err))
-                })
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
             }
+            return to_tool_result(patch::apply_edits(cfg, store, args));
+        }
+        "swarm_init" => {
+            if !has_scope(scope, "mcp:write") {
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
+            }
+            return to_tool_result(swarm.init(cfg, args));
+        }
+        "swarm_register" => {
+            if !has_scope(scope, "mcp:write") {
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
+            }
+            return to_tool_result(swarm.register(cfg, args));
+        }
+        "swarm_freeze_contracts" => {
+            if !has_scope(scope, "mcp:write") {
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
+            }
+            return to_tool_result(swarm.freeze_contracts(cfg, args));
+        }
+        "swarm_apply_batch" => {
+            if !has_scope(scope, "mcp:write") {
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
+            }
+            return to_tool_result(swarm.apply_batch(cfg, store, args));
+        }
+        "swarm_post" => {
+            if !has_scope(scope, "mcp:write") {
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
+            }
+            return to_tool_result(swarm.post(args));
+        }
+        "swarm_close" => {
+            if !has_scope(scope, "mcp:write") {
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
+            }
+            return to_tool_result(swarm.close(args));
         }
         "dev_fast_verify" => {
             if !has_scope(scope, "mcp:verify") {
-                Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:verify scope"))
-            } else {
-                engine::fast_verify(cfg, store, args).and_then(|v| {
-                    let is_err = !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false);
-                    Ok((serde_json::to_string_pretty(&v)?, is_err))
-                })
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:verify scope")));
             }
+            return to_tool_result(engine::fast_verify(cfg, store, args));
         }
         _ => return json!({ "content": [{ "type": "text", "text": format!("Unknown tool: {name}") }], "isError": true }),
     };
 
-    match result {
-        Ok((text, is_err)) => json!({
-            "content": [{ "type": "text", "text": text }],
-            "isError": is_err
-        }),
-        Err(e) => json!({
-            "content": [{ "type": "text", "text": e.to_string() }],
-            "isError": true
-        }),
+    match text_res {
+        Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+        Err(e) => json!({ "content": [{ "type": "text", "text": e.to_string() }], "isError": true }),
     }
 }
 
-pub fn handle_rpc(cfg: &Config, store: &OAuthStore, scope: &str, msg: &Value) -> (Option<Value>, bool) {
+pub async fn handle_rpc_async(
+    cfg: Arc<Config>,
+    store: Arc<OAuthStore>,
+    swarm: Arc<SwarmStore>,
+    scope: &str,
+    msg: &Value,
+) -> (Option<Value>, bool) {
     if let Some(arr) = msg.as_array() {
         let mut responses = Vec::new();
         let mut is_init = false;
         for item in arr {
-            let (resp, init) = handle_single(cfg, store, scope, item);
+            let (resp, init) = handle_single_async(
+                Arc::clone(&cfg),
+                Arc::clone(&store),
+                Arc::clone(&swarm),
+                scope,
+                item,
+            )
+            .await;
             if init {
                 is_init = true;
             }
@@ -216,10 +423,16 @@ pub fn handle_rpc(cfg: &Config, store: &OAuthStore, scope: &str, msg: &Value) ->
             (Some(Value::Array(responses)), is_init)
         };
     }
-    handle_single(cfg, store, scope, msg)
+    handle_single_async(cfg, store, swarm, scope, msg).await
 }
 
-fn handle_single(cfg: &Config, store: &OAuthStore, scope: &str, msg: &Value) -> (Option<Value>, bool) {
+async fn handle_single_async(
+    cfg: Arc<Config>,
+    store: Arc<OAuthStore>,
+    swarm: Arc<SwarmStore>,
+    scope: &str,
+    msg: &Value,
+) -> (Option<Value>, bool) {
     let Some(obj) = msg.as_object() else {
         return (
             Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "Invalid Request" } })),
@@ -259,11 +472,11 @@ fn handle_single(cfg: &Config, store: &OAuthStore, scope: &str, msg: &Value) -> 
         }
         "ping" => (Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })), false),
         "tools/list" => (
-            Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tool_specs(cfg) } })),
+            Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tool_specs(&cfg) } })),
             false,
         ),
         "tools/call" => {
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if !args.is_object() {
                 return (
@@ -275,7 +488,20 @@ fn handle_single(cfg: &Config, store: &OAuthStore, scope: &str, msg: &Value) -> 
                     false,
                 );
             }
-            let res = dispatch_tool(cfg, store, scope, name, &args);
+            if name == "swarm_dispatch" {
+                let res = if !has_scope(scope, "mcp:write") {
+                    to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")))
+                } else {
+                    to_tool_result(swarm.dispatch(&cfg, &store, &args, has_scope(scope, "mcp:verify")).await)
+                };
+                return (Some(json!({ "jsonrpc": "2.0", "id": id, "result": res })), false);
+            }
+            let scope_own = scope.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                dispatch_sync_tool(&cfg, &store, &swarm, &scope_own, &name, &args)
+            })
+            .await
+            .unwrap_or_else(|e| json!({ "content": [{ "type": "text", "text": e.to_string() }], "isError": true }));
             (Some(json!({ "jsonrpc": "2.0", "id": id, "result": res })), false)
         }
         _ => (
