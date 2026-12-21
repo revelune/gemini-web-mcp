@@ -281,7 +281,7 @@ pub(crate) async fn api_swarm_post(
     }
 }
 
-const LOGIN_HTML: &str = r#"<!doctype html>
+const LOGIN_HTML: &str = r##"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -307,9 +307,9 @@ button:hover{background:#7dd3fc}
 <button type="submit">进入群聊</button>
 </form>
 </body>
-</html>"#;
+</html>"##;
 
-const LOGIN_ERROR_HTML: &str = r#"<!doctype html>
+const LOGIN_ERROR_HTML: &str = r##"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -324,9 +324,9 @@ const LOGIN_ERROR_HTML: &str = r#"<!doctype html>
 <a href="/ui/swarms">返回登录</a>
 </div>
 </body>
-</html>"#;
+</html>"##;
 
-const SWARM_BOARD_HTML: &str = r#"<!doctype html>
+const SWARM_BOARD_HTML: &str = r##"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -635,4 +635,4 @@ tick();
 setInterval(() => { if (!paused) tick(); }, 2000);
 </script>
 </body>
-</html>"#;
+</html>"##;
