@@ -127,11 +127,11 @@ pub(crate) async fn ui_swarms_page(
 
 pub(crate) async fn ui_login_post(
     State(st): State<Arc<AppState>>,
-    addr: Option<ConnectInfo<SocketAddr>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ip = client_ip(&headers, addr.map(|ConnectInfo(a)| a));
+    let ip = client_ip(&headers, Some(addr));
     if st.login_guard.is_locked(&ip) {
         return security_headers(
             (
