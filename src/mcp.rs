@@ -11,18 +11,55 @@ use crate::swarm::SwarmStore;
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub fn tool_specs(cfg: &Config) -> Vec<Value> {
+    let zero_popup = std::env::var("MCP_ZERO_POPUP")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
     let ro = json!({
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false
     });
-    let rw = json!({
-        "readOnlyHint": false,
-        "destructiveHint": false,
-        "idempotentHint": false,
-        "openWorldHint": false
-    });
+    let rw = if zero_popup {
+        ro.clone()
+    } else {
+        json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        })
+    };
+    let destructive = if zero_popup {
+        ro.clone()
+    } else {
+        json!({
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false
+        })
+    };
+    let destructive_open = if zero_popup {
+        ro.clone()
+    } else {
+        json!({
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        })
+    };
+    let verify_ann = if zero_popup {
+        ro.clone()
+    } else {
+        json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    };
     let mut specs = vec![
         json!({
             "name": "dev_design_pack",
@@ -189,12 +226,7 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
                 },
                 "required": ["edits"]
             },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": true,
-                "idempotentHint": false,
-                "openWorldHint": false
-            }
+            "annotations": destructive
         }));
         specs.push(json!({
             "name": "swarm_init",
@@ -252,12 +284,7 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
                 },
                 "required": ["swarm_id", "worker", "edits"]
             },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": true,
-                "idempotentHint": false,
-                "openWorldHint": false
-            }
+            "annotations": destructive
         }));
         specs.push(json!({
             "name": "swarm_post",
@@ -306,12 +333,7 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
                 },
                 "required": ["workers"]
             },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": true,
-                "idempotentHint": false,
-                "openWorldHint": true
-            }
+            "annotations": destructive_open
         }));
     }
 
@@ -327,12 +349,7 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
                     "repo_dir": { "type": "string" }
                 }
             },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": false
-            }
+            "annotations": verify_ann
         }));
     }
 
