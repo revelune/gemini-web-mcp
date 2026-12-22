@@ -49,17 +49,23 @@ pub(crate) fn security_headers(mut resp: Response) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     resp
 }
 
-pub(crate) fn client_ip(headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
-    if let Some(cf) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return cf.to_string();
+pub(crate) fn client_ip(cfg: &Config, headers: &HeaderMap, addr: Option<SocketAddr>) -> String {
+    let from_loopback = addr.map(|a| a.ip().is_loopback()).unwrap_or(false);
+    if cfg.trust_proxy_headers && from_loopback {
+        if let Some(cf) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(parsed) = cf.parse::<std::net::IpAddr>() {
+                return parsed.to_string();
+            }
+        }
     }
     addr.map(|a| a.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string())
@@ -162,7 +168,7 @@ async fn register_client(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let ip = client_ip(&headers, Some(addr));
+    let ip = client_ip(&st.cfg, &headers, Some(addr));
     if !st.limiter.allow(&format!("reg:{ip}")) {
         return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limit_exceeded" }))).into_response());
     }
@@ -266,7 +272,7 @@ async fn authorize_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ip = client_ip(&headers, Some(addr));
+    let ip = client_ip(&st.cfg, &headers, Some(addr));
     if st.login_guard.is_locked(&ip) {
         return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "temporarily_locked" }))).into_response());
     }
@@ -354,7 +360,7 @@ async fn token_endpoint(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ip = client_ip(&headers, Some(addr));
+    let ip = client_ip(&st.cfg, &headers, Some(addr));
     if !st.limiter.allow(&format!("tok:{ip}")) {
         return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limit_exceeded" }))).into_response());
     }
@@ -443,7 +449,7 @@ async fn mcp_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let ip = client_ip(&headers, Some(addr));
+    let ip = client_ip(&st.cfg, &headers, Some(addr));
     if !st.limiter.allow(&format!("ip:{ip}")) {
         return security_headers((StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "rate_limit_exceeded" }))).into_response());
     }
@@ -528,8 +534,13 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/ui/login", post(swarm_ui::ui_login_post))
         .route("/ui/logout", post(swarm_ui::ui_logout_post))
         .route("/api/swarms", get(swarm_ui::api_swarms_list))
+        .route("/api/swarms/init", post(swarm_ui::api_swarm_init))
         .route("/api/swarms/{swarm_id}", get(swarm_ui::api_swarm_detail))
+        .route("/api/swarms/{swarm_id}/wait", get(swarm_ui::api_swarm_wait))
         .route("/api/swarms/{swarm_id}/post", post(swarm_ui::api_swarm_post))
+        .route("/api/swarms/{swarm_id}/register", post(swarm_ui::api_swarm_register))
+        .route("/api/swarms/{swarm_id}/new-round", post(swarm_ui::api_swarm_new_round))
+        .route("/api/swarms/{swarm_id}/close", post(swarm_ui::api_swarm_close))
         .layer(RequestBodyLimitLayer::new(body_limit))
         .with_state(state)
 }
@@ -614,6 +625,8 @@ mod tests {
             access_token_ttl_secs: 3600,
             refresh_token_ttl_secs: 86_400,
             allow_localhost_redirect: true,
+            trust_proxy_headers: false,
+            zero_popup: false,
             enable_write_tool: true,
             enable_verify_tool: true,
             allowed_scopes: vec![
@@ -669,7 +682,7 @@ mod tests {
             .unwrap()
             .contains("oauth-protected-resource"));
 
-        // tools/list returns 20 tools with honest annotations (10 core + 10 swarm)
+        // tools/list returns 21 tools with honest annotations (10 core + 11 swarm)
         let req = Request::builder()
             .method("POST")
             .uri("/mcp")
@@ -683,7 +696,7 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         let tools = v["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 21);
 
         let rpc = |scope: &'static str, msg: Value| {
             let st_c = st.clone();
@@ -990,5 +1003,184 @@ mod tests {
         let bridge_html = String::from_utf8(post_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
         assert!(bridge_html.contains("https://oauth-redirect.googleusercontent.com/r/test?code="));
         assert!(bridge_html.contains("window.location.replace("));
+    }
+
+    #[test]
+    fn test_client_ip_proxy_header_trust() {
+        let (st, _g) = test_state();
+        let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let remote = Some(SocketAddr::from(([198, 51, 100, 9], 4000)));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.7"));
+
+        assert!(!st.cfg.trust_proxy_headers);
+        assert_eq!(client_ip(&st.cfg, &headers, loopback), "127.0.0.1");
+        assert_eq!(client_ip(&st.cfg, &headers, remote), "198.51.100.9");
+
+        let mut trusted = (*st.cfg).clone();
+        trusted.trust_proxy_headers = true;
+        assert_eq!(client_ip(&trusted, &headers, loopback), "203.0.113.7");
+        assert_eq!(client_ip(&trusted, &headers, remote), "198.51.100.9");
+
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(client_ip(&trusted, &headers, loopback), "127.0.0.1");
+        assert_eq!(client_ip(&trusted, &headers, None), "unknown");
+    }
+
+    #[test]
+    fn test_filter_sensitive_diff_and_redact_secrets() {
+        let raw_diff = concat!(
+            "diff --git \"a/my dir/.env\" \"b/my dir/.env\"\n",
+            "+SECRET=top-secret-env-value\n",
+            "diff --git a/src/app.py b/src/app.py\n",
+            "+ok_line = 'keep'\n",
+            "+gkey = 'AIzaSyD1234567890abcdefg'\n",
+            "+akey = 'sk-proj-1234567890abcdefghijkl'\n",
+            "+gh = 'ghp_1234567890abcdefghijkl'\n",
+        );
+        let filtered = crate::security::filter_sensitive_diff(raw_diff);
+        assert!(filtered.contains("[REDACTED: sensitive file diff omitted]"));
+        assert!(!filtered.contains("top-secret-env-value"));
+        assert!(filtered.contains("ok_line = 'keep'"));
+        assert!(filtered.contains("[REDACTED_GOOGLE_KEY]"));
+        assert!(filtered.contains("[REDACTED_API_KEY]"));
+        assert!(filtered.contains("[REDACTED_GH_TOKEN]"));
+
+        let raw_text = concat!(
+            "Authorization: Bearer tok_1234567890abcdefghijklmn\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nabc123\n-----END RSA PRIVATE KEY-----\n",
+        );
+        let redacted = crate::security::redact_secrets(raw_text);
+        assert!(redacted.contains("Bearer [REDACTED_TOKEN]"));
+        assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(!redacted.contains("abc123"));
+    }
+
+    #[test]
+    fn test_swarm_persistent_room_multi_round() {
+        let (st, _g) = test_state();
+        let sid = "multi_r1";
+
+        let init = st
+            .swarm
+            .init(&st.cfg, &json!({ "swarm_id": sid, "title": "Multi Round" }))
+            .unwrap();
+        assert_eq!(init["status"], "active");
+
+        st.swarm
+            .register(
+                &st.cfg,
+                &json!({
+                    "swarm_id": sid,
+                    "handle": "@worker-a",
+                    "role": "worker",
+                    "owned_files": ["src/app.py"]
+                }),
+            )
+            .unwrap();
+        st.swarm
+            .register(
+                &st.cfg,
+                &json!({ "swarm_id": sid, "handle": "@verifier", "role": "verifier" }),
+            )
+            .unwrap();
+        st.swarm
+            .post(&json!({
+                "swarm_id": sid,
+                "sender": "@verifier",
+                "to": ["@worker-a"],
+                "tag": "approved",
+                "message": "Round 1 approved"
+            }))
+            .unwrap();
+
+        let closed = st
+            .swarm
+            .close(&json!({ "swarm_id": sid, "summary": "Round 1 done" }))
+            .unwrap();
+        assert_eq!(closed["status"], "closed");
+
+        let closed_err = st
+            .swarm
+            .post(&json!({
+                "swarm_id": sid,
+                "sender": "@worker-a",
+                "to": ["@verifier"],
+                "tag": "update",
+                "message": "Should fail while closed"
+            }))
+            .unwrap_err()
+            .to_string();
+        assert!(closed_err.contains("SWARM_CLOSED"));
+
+        let r2 = st
+            .swarm
+            .new_round(&json!({ "swarm_id": sid, "goal": "Round 2", "clear_locks": true }))
+            .unwrap();
+        assert_eq!(r2["status"], "active");
+
+        let reg_w2 = st
+            .swarm
+            .register(
+                &st.cfg,
+                &json!({
+                    "swarm_id": sid,
+                    "handle": "@worker-a",
+                    "role": "worker",
+                    "owned_files": ["src/app.py"]
+                }),
+            )
+            .unwrap();
+        assert_eq!(reg_w2["ok"], true);
+        assert_eq!(reg_w2["state"], "working");
+    }
+
+    #[test]
+    fn test_refresh_token_single_use_replay_denied() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use sha2::{Digest, Sha256};
+
+        let (st, _g) = test_state();
+        let redirect_uri = "https://oauth-redirect.googleusercontent.com/r/test";
+        let reg = st
+            .store
+            .register_client(
+                &st.cfg,
+                &json!({
+                    "client_name": "Replay Test",
+                    "redirect_uris": [redirect_uri],
+                    "token_endpoint_auth_method": "none"
+                }),
+            )
+            .unwrap();
+        let client_id = reg["client_id"].as_str().unwrap();
+
+        let verifier = "v".repeat(50);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let code = st
+            .store
+            .issue_code(client_id, redirect_uri, &challenge, "mcp:read")
+            .unwrap();
+
+        let tok1 = st
+            .store
+            .exchange_code(&st.cfg, &code, client_id, redirect_uri, &verifier, None)
+            .unwrap();
+        let rt1 = tok1["refresh_token"].as_str().unwrap();
+
+        let tok2 = st
+            .store
+            .refresh_token(&st.cfg, rt1, Some(client_id), None)
+            .unwrap();
+        assert_ne!(rt1, tok2["refresh_token"].as_str().unwrap());
+        assert!(st.store.verify_bearer(&st.cfg, tok2["access_token"].as_str().unwrap()).is_some());
+
+        let replay_err = st
+            .store
+            .refresh_token(&st.cfg, rt1, Some(client_id), None)
+            .unwrap_err()
+            .to_string();
+        assert!(replay_err.contains("invalid_grant"));
     }
 }
