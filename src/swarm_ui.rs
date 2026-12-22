@@ -337,7 +337,7 @@ a{display:inline-block;margin-top:12px;padding:10px 16px;background:#111;color:#
 </body>
 </html>"#;
 
-const SWARM_BOARD_HTML: &str = r#"<!doctype html>
+const SWARM_BOARD_HTML: &str = r##"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -723,4 +723,4 @@ tick();
 setInterval(() => { if (!paused) tick(); }, 2000);
 </script>
 </body>
-</html>"#;
+</html>"##;
