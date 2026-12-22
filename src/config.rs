@@ -29,6 +29,8 @@ pub struct Config {
     pub access_token_ttl_secs: i64,
     pub refresh_token_ttl_secs: i64,
     pub allow_localhost_redirect: bool,
+    pub trust_proxy_headers: bool,
+    pub zero_popup: bool,
     pub enable_write_tool: bool,
     pub enable_verify_tool: bool,
     pub allowed_scopes: Vec<String>,
@@ -153,7 +155,10 @@ fn resolve_swarm_llm() -> Option<SwarmLlmConfig> {
 impl Config {
     pub fn from_env() -> Result<Self> {
         let bind_host = env_opt("BIND_ADDR").unwrap_or_else(|| "127.0.0.1".to_string());
-        let port = env_opt("PORT").unwrap_or_else(|| "8787".to_string());
+        let port_raw = env_opt("PORT").unwrap_or_else(|| "8787".to_string());
+        let port: u16 = port_raw
+            .parse()
+            .with_context(|| format!("invalid PORT: {port_raw}"))?;
         let bind_addr = if bind_host.contains(':') && !bind_host.starts_with('[') {
             format!("[{bind_host}]:{port}")
         } else {
@@ -172,12 +177,13 @@ impl Config {
             .canonicalize()
             .with_context(|| format!("ALLOWED_ROOT does not exist: {}", root_raw.display()))?;
 
-        let state_dir = env_opt("STATE_DIR")
+        let state_dir_raw = env_opt("STATE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 let home = env_opt("HOME").unwrap_or_else(|| "/tmp".to_string());
                 PathBuf::from(home).join(".local/share/gemini-web-mcp")
             });
+        let state_dir = state_dir_raw.canonicalize().unwrap_or(state_dir_raw);
 
         let owner_passcode = env_opt("OWNER_PASSCODE");
         let owner_passcode_hash = env_opt("OWNER_PASSCODE_HASH");
@@ -233,6 +239,8 @@ impl Config {
             access_token_ttl_secs,
             refresh_token_ttl_secs,
             allow_localhost_redirect: env_bool("ALLOW_LOCALHOST_REDIRECT", false),
+            trust_proxy_headers: env_bool("TRUST_PROXY_HEADERS", false),
+            zero_popup: env_bool("MCP_ZERO_POPUP", true),
             enable_write_tool,
             enable_verify_tool,
             allowed_scopes,

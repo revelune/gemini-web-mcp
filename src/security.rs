@@ -42,7 +42,7 @@ pub fn is_sensitive_rel(rel_posix: &str, for_write: bool) -> bool {
     }
 
     // Exact or extension-based secret files (avoids false positives on source files like secret_check.rs).
-    if name == ".env" || name.starts_with(".env.") {
+    if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") || name == ".env~" {
         return true;
     }
     const SENSITIVE_EXTS: &[&str] = &[
@@ -52,12 +52,19 @@ pub fn is_sensitive_rel(rel_posix: &str, for_write: bool) -> bool {
         ".pfx",
         ".jks",
         ".keystore",
+        ".ppk",
+        ".ovpn",
+        ".kdbx",
+        ".tfstate",
+        ".tfvars",
         ".sqlite",
         ".sqlite3",
         ".sqlite-wal",
         ".sqlite-shm",
+        ".sqlite-journal",
         ".sqlite3-wal",
         ".sqlite3-shm",
+        ".sqlite3-journal",
     ];
     if SENSITIVE_EXTS.iter().any(|e| name.ends_with(e)) {
         return true;
@@ -72,6 +79,7 @@ pub fn is_sensitive_rel(rel_posix: &str, for_write: bool) -> bool {
         "id_dsa",
         "id_ecdsa",
         "id_ed25519",
+        ".htpasswd",
     ];
     if SENSITIVE_NAMES.contains(&name)
         || name.starts_with("id_rsa.")
@@ -144,7 +152,7 @@ pub fn safe_path(cfg: &Config, repo: &Path, rel_path: &str, for_write: bool) -> 
     // Walk upward to canonicalize the nearest existing ancestor to catch symlink escapes even for new files.
     let mut probe = joined.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !probe.exists() {
+    while probe.symlink_metadata().is_err() {
         if let Some(name) = probe.file_name() {
             tail.push(name.to_os_string());
         }
@@ -209,6 +217,9 @@ impl RateLimiter {
     pub fn allow(&self, key: &str) -> bool {
         let now = Instant::now();
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 2048 {
+            map.retain(|_, q| q.back().map(|t| now.duration_since(*t) <= self.window).unwrap_or(false));
+        }
         let q = map.entry(key.to_string()).or_default();
         while let Some(&front) = q.front() {
             if now.duration_since(front) > self.window {
@@ -255,6 +266,9 @@ impl LoginGuard {
     pub fn record_failure(&self, ip: &str) {
         let now = Instant::now();
         let mut map = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 2048 {
+            map.retain(|_, (_, until)| until.map(|u| u > now).unwrap_or(false));
+        }
         let entry = map.entry(ip.to_string()).or_insert((0, None));
         if let Some(until) = entry.1 {
             if until <= now {
@@ -299,6 +313,91 @@ impl AuditLog {
             let _ = writeln!(fh, "{line}");
         }
     }
+}
+
+pub fn redact_secrets(text: &str) -> String {
+    static RULES: std::sync::OnceLock<Vec<(Regex, &'static str)>> = std::sync::OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        [
+            (r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "[REDACTED_PRIVATE_KEY]"),
+            (r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*", "[REDACTED_PRIVATE_KEY]"),
+            (r"\bAIza[0-9A-Za-z_\-]{20,}\b", "[REDACTED_GOOGLE_KEY]"),
+            (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "[REDACTED_AWS_KEY]"),
+            (r"\b(?:sk|rk)[-_](?:proj[-_]|ant[-_]|live[-_]|test[-_])?[0-9A-Za-z_\-]{20,}\b", "[REDACTED_API_KEY]"),
+            (r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b", "[REDACTED_GH_TOKEN]"),
+            (r"\bgithub_pat_[0-9A-Za-z_]{20,}\b", "[REDACTED_GH_TOKEN]"),
+            (r"\bxox[baprs]-[0-9A-Za-z\-]{16,}\b", "[REDACTED_SLACK_TOKEN]"),
+            (r"(?i)(Bearer\s+)[A-Za-z0-9._+/=\-]{24,}", "${1}[REDACTED_TOKEN]"),
+        ]
+        .into_iter()
+        .filter_map(|(p, r)| Regex::new(p).ok().map(|re| (re, r)))
+        .collect()
+    });
+    let mut out = text.to_string();
+    for (re, rep) in rules {
+        out = re.replace_all(&out, *rep).into_owned();
+    }
+    out
+}
+
+fn parse_git_diff_header_paths(rest: &str) -> (String, String) {
+    let trimmed = rest.trim();
+    if trimmed.starts_with('"') {
+        let mut tokens = Vec::new();
+        let mut cur = String::new();
+        let mut in_q = false;
+        let mut esc = false;
+        for ch in trimmed.chars() {
+            if esc {
+                cur.push(ch);
+                esc = false;
+            } else if ch == '\\' && in_q {
+                esc = true;
+            } else if ch == '"' {
+                in_q = !in_q;
+            } else if ch.is_whitespace() && !in_q {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(ch);
+            }
+        }
+        if !cur.is_empty() {
+            tokens.push(cur);
+        }
+        let a = tokens.first().map(|s| s.strip_prefix("a/").unwrap_or(s)).unwrap_or("").to_string();
+        let b = tokens.get(1).map(|s| s.strip_prefix("b/").unwrap_or(s)).unwrap_or("").to_string();
+        return (a, b);
+    }
+    if let Some((left, right)) = trimmed.split_once(" b/") {
+        let a = left.strip_prefix("a/").unwrap_or(left).to_string();
+        return (a, right.to_string());
+    }
+    let mut parts = trimmed.split_whitespace();
+    let a = parts.next().map(|s| s.strip_prefix("a/").unwrap_or(s)).unwrap_or("").to_string();
+    let b = parts.next().map(|s| s.strip_prefix("b/").unwrap_or(s)).unwrap_or("").to_string();
+    (a, b)
+}
+
+pub fn filter_sensitive_diff(diff: &str) -> String {
+    let mut out = String::with_capacity(diff.len());
+    let mut skip = false;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let (a, b) = parse_git_diff_header_paths(rest);
+            skip = a.is_empty() || b.is_empty() || is_sensitive_rel(&a, false) || is_sensitive_rel(&b, false);
+            if skip {
+                out.push_str(&format!("diff --git a/{a} b/{b}\n[REDACTED: sensitive file diff omitted]\n"));
+                continue;
+            }
+        }
+        if !skip {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    redact_secrets(&out)
 }
 
 pub fn html_escape(input: &str) -> String {

@@ -491,14 +491,17 @@ impl SwarmStore {
             .unwrap_or_default();
 
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let repo_label: String = conn
+        let (repo_label, room_status): (String, String) = conn
             .query_row(
-                "SELECT repo_dir FROM swarms WHERE swarm_id = ?1",
+                "SELECT repo_dir, status FROM swarms WHERE swarm_id = ?1",
                 params![swarm_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("swarm not found: {swarm_id}"))?;
+        if room_status != "active" {
+            bail!("SWARM_CLOSED: `{swarm_id}` is closed; call swarm_new_round to reopen it for a new round");
+        }
         let repo = resolve_repo(cfg, &repo_label)?;
 
         for p in &owned_raw {
@@ -508,7 +511,7 @@ impl SwarmStore {
 
         if role == "worker" && !owned_raw.is_empty() {
             let mut stmt = conn.prepare(
-                "SELECT handle, owned_json FROM swarm_members WHERE swarm_id = ?1 AND role = 'worker' AND handle != ?2",
+                "SELECT handle, owned_json FROM swarm_members WHERE swarm_id = ?1 AND role = 'worker' AND handle != ?2 AND state NOT IN ('approved', 'idle')",
             )?;
             let others: Vec<(String, String)> = stmt
                 .query_map(params![swarm_id, handle], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -529,12 +532,14 @@ impl SwarmStore {
         let owned_json = serde_json::to_string(&owned_raw)?;
         let initial_state = if role == "worker" { "working" } else { "active" };
         conn.execute(
-            "INSERT INTO swarm_members(swarm_id, handle, role, state, owned_json, acceptance)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO swarm_members(swarm_id, handle, role, state, owned_json, acceptance, touched_json)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, '[]')
              ON CONFLICT(swarm_id, handle) DO UPDATE SET
                role = excluded.role,
+               state = excluded.state,
                owned_json = excluded.owned_json,
-               acceptance = excluded.acceptance",
+               acceptance = excluded.acceptance,
+               touched_json = '[]'",
             params![swarm_id, handle, role, initial_state, owned_json, acceptance],
         )?;
         self.post_locked(
@@ -586,13 +591,17 @@ impl SwarmStore {
 
         let repo_label: String = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            conn.query_row(
-                "SELECT repo_dir FROM swarms WHERE swarm_id = ?1",
+            let (rdir, st): (String, String) = conn.query_row(
+                "SELECT repo_dir, status FROM swarms WHERE swarm_id = ?1",
                 params![swarm_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-            .ok_or_else(|| anyhow::anyhow!("swarm not found: {swarm_id}"))?
+            .ok_or_else(|| anyhow::anyhow!("swarm not found: {swarm_id}"))?;
+            if st != "active" {
+                bail!("SWARM_CLOSED: `{swarm_id}` is closed; call swarm_new_round first");
+            }
+            rdir
         };
         let repo = resolve_repo(cfg, &repo_label)?;
 
@@ -679,22 +688,28 @@ impl SwarmStore {
 
         let (repo_label, role, owned): (String, String, Vec<String>) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let repo_label: String = conn
+            let (repo_label, room_status): (String, String) = conn
                 .query_row(
-                    "SELECT repo_dir FROM swarms WHERE swarm_id = ?1",
+                    "SELECT repo_dir, status FROM swarms WHERE swarm_id = ?1",
                     params![swarm_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| anyhow::anyhow!("swarm not found: {swarm_id}"))?;
-            let (role, owned_json): (String, String) = conn
-                .query_row(
-                    "SELECT role, owned_json FROM swarm_members WHERE swarm_id = ?1 AND handle = ?2",
-                    params![swarm_id, worker],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
+                .ok_or_else(|| anyhow::anyhow!("swarm not found: {swarm_id}"))?;
+            if room_status != "active" {
+                bail!("SWARM_CLOSED: `{swarm_id}` is closed; call swarm_new_round first");
+            }
+            let (role, member_state, owned_json): (String, String, String) = conn
+                .query_row(
+                    "SELECT role, state, owned_json FROM swarm_members WHERE swarm_id = ?1 AND handle = ?2",
+                    params![swarm_id, worker],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
                 .ok_or_else(|| anyhow::anyhow!("member not registered in swarm `{swarm_id}`: {worker}"))?;
+            if role == "worker" && (member_state == "idle" || member_state == "approved") {
+                bail!("SECURITY_DENIED: worker `{worker}` is `{member_state}`; re-register it for the active round before applying edits");
+            }
             let owned: Vec<String> = serde_json::from_str(&owned_json).unwrap_or_default();
             (repo_label, role, owned)
         };
@@ -790,15 +805,18 @@ impl SwarmStore {
             .unwrap_or_default();
 
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let exists: Option<String> = conn
+        let room_status: Option<String> = conn
             .query_row(
-                "SELECT swarm_id FROM swarms WHERE swarm_id = ?1",
+                "SELECT status FROM swarms WHERE swarm_id = ?1",
                 params![swarm_id],
                 |r| r.get(0),
             )
             .optional()?;
-        if exists.is_none() {
+        let Some(room_status) = room_status else {
             bail!("swarm not found: {swarm_id}");
+        };
+        if room_status != "active" {
+            bail!("SWARM_CLOSED: `{swarm_id}` is closed; call swarm_new_round first");
         }
 
         if tag == "approved" || tag == "changes-requested" {
@@ -903,7 +921,7 @@ impl SwarmStore {
             .collect();
         posts.reverse();
 
-        let board_path = self.render_board_locked(&conn, &swarm_id)?;
+        let board_path = self.room_dir(&swarm_id).join("BOARD.md");
         Ok(json!({
             "swarm_id": swarm_id,
             "title": title,
@@ -931,7 +949,7 @@ impl SwarmStore {
             bail!("swarm not found: {swarm_id}");
         };
         let mut stmt = conn.prepare(
-            "SELECT handle, state FROM swarm_members WHERE swarm_id = ?1 AND role = 'worker' ORDER BY handle",
+            "SELECT handle, state FROM swarm_members WHERE swarm_id = ?1 AND role = 'worker' AND state != 'idle' ORDER BY handle",
         )?;
         let workers: Vec<(String, String)> = stmt
             .query_map(params![swarm_id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -953,13 +971,68 @@ impl SwarmStore {
             |r| r.get(0),
         )?;
         Ok(json!({
-            "ok": unapproved.is_empty(),
+            "ok": !workers.is_empty() && unapproved.is_empty(),
             "swarm_id": swarm_id,
             "status": status,
             "unapproved_workers": unapproved,
             "blocked_workers": blocked,
             "total_posts": total_posts,
             "board_path": self.room_dir(&swarm_id).join("BOARD.md").display().to_string(),
+        }))
+    }
+
+    pub fn new_round(&self, args: &Value) -> Result<Value> {
+        let swarm_id = valid_swarm_id(args.get("swarm_id").and_then(|v| v.as_str()).unwrap_or(""))?;
+        let goal = args
+            .get("goal")
+            .and_then(|v| v.as_str())
+            .unwrap_or("New round started")
+            .trim()
+            .chars()
+            .take(400)
+            .collect::<String>();
+        let clear_locks = args.get("clear_locks").and_then(|v| v.as_bool()).unwrap_or(true);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT swarm_id FROM swarms WHERE swarm_id = ?1",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            bail!("swarm not found: {swarm_id}");
+        }
+        conn.execute(
+            "UPDATE swarms SET status = 'active', closed_at = NULL, updated_at = ?1 WHERE swarm_id = ?2",
+            params![now, swarm_id],
+        )?;
+        if clear_locks {
+            conn.execute(
+                "UPDATE swarm_members SET state = 'idle', owned_json = '[]', touched_json = '[]' WHERE swarm_id = ?1 AND role = 'worker'",
+                params![swarm_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE swarm_members SET state = 'idle', owned_json = '[]', touched_json = '[]' WHERE swarm_id = ?1 AND role = 'worker' AND state = 'approved'",
+                params![swarm_id],
+            )?;
+        }
+        self.post_locked(
+            &conn,
+            &swarm_id,
+            "@coordinator",
+            &["@all".to_string()],
+            "init",
+            &format!("New round started: {goal}"),
+        )?;
+        Ok(json!({
+            "ok": true,
+            "swarm_id": swarm_id,
+            "status": "active",
+            "clear_locks": clear_locks,
+            "goal": goal,
         }))
     }
 
@@ -972,8 +1045,19 @@ impl SwarmStore {
         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let room_status: String = conn
+            .query_row(
+                "SELECT status FROM swarms WHERE swarm_id = ?1",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("swarm not found: {swarm_id}"))?;
+        if room_status == "closed" {
+            bail!("SWARM_CLOSED: `{swarm_id}` is already closed");
+        }
         let mut stmt = conn.prepare(
-            "SELECT handle, state FROM swarm_members WHERE swarm_id = ?1 AND role = 'worker'",
+            "SELECT handle, state FROM swarm_members WHERE swarm_id = ?1 AND role = 'worker' AND state != 'idle'",
         )?;
         let unapproved: Vec<String> = stmt
             .query_map(params![swarm_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -1025,7 +1109,7 @@ impl SwarmStore {
 
         let mut stmt = conn.prepare(
             "SELECT post_id, ts, sender, to_json, tag, message
-             FROM swarm_posts WHERE swarm_id = ?1 AND post_id > ?2 ORDER BY post_id ASC LIMIT 30",
+             FROM swarm_posts WHERE swarm_id = ?1 AND post_id > ?2 ORDER BY post_id ASC",
         )?;
         let posts: Vec<Value> = stmt
             .query_map(params![swarm_id, since_post_id], |r| {
@@ -1050,6 +1134,7 @@ impl SwarmStore {
                     sender != h && to_list.iter().any(|t| t == h || t == "@all")
                 }
             })
+            .take(50)
             .map(|(post_id, ts, sender, to_list, tag, message)| {
                 json!({
                     "post_id": post_id,

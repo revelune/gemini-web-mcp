@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::oauth::OAuthStore;
-use crate::security::{is_sensitive_rel, resolve_repo, safe_path, sanitize_check_arg, truncate_text};
+use crate::security::{filter_sensitive_diff, is_sensitive_rel, redact_secrets, resolve_repo, safe_path, sanitize_check_arg, truncate_text};
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -554,7 +554,8 @@ pub fn git_safe_diff(cfg: &Config, args: &Value) -> Result<String> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let trimmed = combined.trim();
+    let filtered = filter_sensitive_diff(&combined);
+    let trimmed = filtered.trim();
     Ok(truncate_text(
         if trimmed.is_empty() { "(no diff)" } else { trimmed },
         max_chars,
@@ -565,6 +566,57 @@ pub fn git_safe_diff(cfg: &Config, args: &Value) -> Result<String> {
 struct TrustedChecks {
     #[serde(default)]
     checks: HashMap<String, Vec<String>>,
+}
+
+fn drain_pipe_capped<R: std::io::Read>(mut reader: R, cap: u64) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = reader.by_ref().take(cap).read_to_end(&mut buf);
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    buf
+}
+
+fn run_isolated_cmd(prog: &str, args: &[&str], repo: &Path, timeout_secs: u64) -> Result<(bool, String)> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .current_dir(repo)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "VIRTUAL_ENV", "PYTHONPATH", "RUSTUP_HOME", "CARGO_HOME"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let stdout_h = child.stdout.take();
+    let stderr_h = child.stderr.take();
+    let t_out = std::thread::spawn(move || stdout_h.map(|s| drain_pipe_capped(s, 262_144)).unwrap_or_default());
+    let t_err = std::thread::spawn(move || stderr_h.map(|s| drain_pipe_capped(s, 262_144)).unwrap_or_default());
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let out_b = t_out.join().unwrap_or_default();
+            let err_b = t_err.join().unwrap_or_default();
+            let txt = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out_b),
+                String::from_utf8_lossy(&err_b)
+            );
+            return Ok((status.success(), redact_secrets(txt.trim())));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+            return Ok((false, format!("command `{prog}` timed out after {timeout_secs}s")));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn load_trusted_checks(store: &OAuthStore) -> HashMap<String, Vec<String>> {
@@ -615,40 +667,18 @@ pub fn fast_verify(cfg: &Config, store: &OAuthStore, args: &Value) -> Result<Val
                 if py_files.is_empty() {
                     (true, "(no .py files specified)".to_string())
                 } else {
-                    let out = Command::new("python3")
-                        .args(["-m", "py_compile"])
-                        .args(&py_files)
-                        .current_dir(&repo)
-                        .output()?;
-                    let txt = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    (out.status.success(), truncate_text(txt.trim(), 4000))
+                    let mut py_args: Vec<&str> = vec!["-m", "py_compile", "--"];
+                    py_args.extend(py_files.iter().map(String::as_str));
+                    let (ok, txt) = run_isolated_cmd("python3", &py_args, &repo, 45)?;
+                    (ok, truncate_text(&txt, 4000))
                 }
             }
             "unittest" => {
-                let out = Command::new("python3")
-                    .args(["-m", "unittest", "discover"])
-                    .current_dir(&repo)
-                    .output()?;
-                let txt = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                (out.status.success(), truncate_text(txt.trim(), 6000))
+                let (ok, txt) = run_isolated_cmd("python3", &["-m", "unittest", "discover"], &repo, 90)?;
+                (ok, truncate_text(&txt, 6000))
             }
-            "pytest" => match Command::new("pytest").arg("-q").current_dir(&repo).output() {
-                Ok(out) => {
-                    let txt = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    (out.status.success(), truncate_text(txt.trim(), 6000))
-                }
+            "pytest" => match run_isolated_cmd("pytest", &["-q"], &repo, 90) {
+                Ok((ok, txt)) => (ok, truncate_text(&txt, 6000)),
                 Err(e) => (false, format!("pytest unavailable: {e}")),
             },
             "git_status" => {
@@ -695,16 +725,9 @@ pub fn fast_verify(cfg: &Config, store: &OAuthStore, args: &Value) -> Result<Val
                         let safe_extra: Result<Vec<String>> =
                             safe_files.iter().map(|s| sanitize_check_arg(s)).collect();
                         let _ = safe_extra?;
-                        let out = Command::new(&argv[0])
-                            .args(&argv[1..])
-                            .current_dir(&repo)
-                            .output()?;
-                        let txt = format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&out.stdout),
-                            String::from_utf8_lossy(&out.stderr)
-                        );
-                        (out.status.success(), truncate_text(txt.trim(), 6000))
+                        let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+                        let (ok, txt) = run_isolated_cmd(&argv[0], &rest, &repo, 120)?;
+                        (ok, truncate_text(&txt, 6000))
                     }
                 } else {
                     (false, format!("disallowed check name: {custom}"))
@@ -790,8 +813,9 @@ pub fn three_hop_review_pack(cfg: &Config, args: &Value) -> Result<String> {
             .unwrap_or_default();
     }
 
-    // Filter out any sensitive paths from review pack output.
+    // Filter out any sensitive paths and diff hunks from review pack output.
     changed.retain(|p| !is_sensitive_rel(p, false));
+    diff_text = filter_sensitive_diff(&diff_text);
 
     let stems: Vec<String> = changed
         .iter()

@@ -152,7 +152,7 @@ impl OAuthStore {
         let Ok(u) = Url::parse(raw) else {
             return false;
         };
-        if u.fragment().is_some() || u.host_str().is_none() {
+        if u.fragment().is_some() || u.host_str().is_none() || !u.username().is_empty() || u.password().is_some() {
             return false;
         }
         match u.scheme() {
@@ -368,8 +368,14 @@ impl OAuthStore {
         let Some((c_id, r_uri, challenge, scope, exp, used)) = row else {
             bail!("invalid_grant");
         };
-        conn.execute("UPDATE auth_codes SET used = 1 WHERE code_hash = ?1", params![ch])?;
         if used != 0 || exp < now || c_id != client_id || r_uri != redirect_uri {
+            bail!("invalid_grant");
+        }
+        let changed = conn.execute(
+            "UPDATE auth_codes SET used = 1 WHERE code_hash = ?1 AND used = 0 AND expires_at >= ?2",
+            params![ch, now],
+        )?;
+        if changed != 1 {
             bail!("invalid_grant");
         }
         if !verify_pkce_s256(verifier, &challenge) {
@@ -387,38 +393,54 @@ impl OAuthStore {
     ) -> Result<Value> {
         let now = Utc::now().timestamp();
         let rh = sha256_hex(refresh);
-        let stored_client_id: String;
-        let scope: String;
-        {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let row: Option<(String, String, i64, i64)> = conn
-                .query_row(
-                    "SELECT client_id, scope, expires_at, revoked FROM tokens WHERE token_hash = ?1 AND kind = 'refresh'",
-                    params![rh],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let Some((cid, sc, exp, revoked)) = row else {
-                bail!("invalid_grant");
-            };
-            if revoked != 0 || exp < now {
-                bail!("invalid_grant");
-            }
-            if let Some(req_cid) = client_id {
-                if !req_cid.is_empty() && req_cid != cid {
-                    bail!("invalid_grant");
-                }
-            }
-            stored_client_id = cid;
-            scope = sc;
-        }
-        if let Some(client) = self.get_client(&stored_client_id)? {
-            if !Self::verify_client_secret(&client, client_secret) {
-                bail!("invalid_client");
-            }
-        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute("UPDATE tokens SET revoked = 1 WHERE token_hash = ?1", params![rh])?;
+        let row: Option<(String, String, i64, i64)> = conn
+            .query_row(
+                "SELECT client_id, scope, expires_at, revoked FROM tokens WHERE token_hash = ?1 AND kind = 'refresh'",
+                params![rh],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((stored_client_id, scope, exp, revoked)) = row else {
+            bail!("invalid_grant");
+        };
+        if revoked != 0 || exp < now {
+            bail!("invalid_grant");
+        }
+        if let Some(req_cid) = client_id {
+            if !req_cid.is_empty() && req_cid != stored_client_id {
+                bail!("invalid_grant");
+            }
+        }
+        let client_row: Option<(String, Option<String>, String, String, String)> = conn
+            .query_row(
+                "SELECT client_id, client_secret_hash, client_name, redirect_uris_json, auth_method FROM clients WHERE client_id = ?1",
+                params![stored_client_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((cid, secret_hash, cname, uris_json, auth_method)) = client_row else {
+            bail!("invalid_client");
+        };
+        let client = ClientRecord {
+            client_id: cid,
+            client_secret_hash: secret_hash,
+            client_name: cname,
+            redirect_uris: serde_json::from_str(&uris_json).unwrap_or_default(),
+            auth_method,
+        };
+        if !Self::verify_client_secret(&client, client_secret) {
+            bail!("invalid_client");
+        }
+        let changed = conn.execute(
+            "UPDATE tokens SET revoked = 1 WHERE token_hash = ?1 AND kind = 'refresh' AND revoked = 0 AND expires_at >= ?2",
+            params![rh, now],
+        )?;
+        if changed != 1 {
+            bail!("invalid_grant");
+        }
+        let _ = conn.execute("DELETE FROM auth_codes WHERE expires_at < ?1", params![now - 3600]);
+        let _ = conn.execute("DELETE FROM tokens WHERE expires_at < ?1", params![now - 86400]);
         self.mint_tokens_locked(&conn, cfg, &stored_client_id, &scope)
     }
 

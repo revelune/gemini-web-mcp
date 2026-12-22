@@ -1,0 +1,36 @@
+{
+  "swarm_id": "gemini-web-mcp",
+  "title": "gemini-web-mcp Persistent Dev Swarm",
+  "agents": [
+    {
+      "handle": "@agy-rust",
+      "role": "worker",
+      "agy_agent": "default",
+      "repo_dir": ".",
+      "owned_files": ["src/"],
+      "acceptance": "Rust security, swarm engine, and MCP protocol changes with unit tests",
+      "cold_start": false,
+      "extra_args": []
+    },
+    {
+      "handle": "@agy-ui",
+      "role": "worker",
+      "agy_agent": "default",
+      "repo_dir": ".",
+      "owned_files": ["src/swarm_ui.rs", "scripts/"],
+      "acceptance": "Zero-flicker CSP-safe Swarm Web UI and bridge scripts",
+      "cold_start": false,
+      "extra_args": []
+    },
+    {
+      "handle": "@verifier",
+      "role": "verifier",
+      "agy_agent": "default",
+      "repo_dir": ".",
+      "owned_files": [],
+      "acceptance": "Cold-start 3-hop red-team review; always start verdict with VERDICT: APPROVED or VERDICT: CHANGES_REQUESTED",
+      "cold_start": true,
+      "extra_args": []
+    }
+  ]
+}

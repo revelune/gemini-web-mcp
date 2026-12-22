@@ -11,9 +11,7 @@ use crate::swarm::SwarmStore;
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub fn tool_specs(cfg: &Config) -> Vec<Value> {
-    let zero_popup = std::env::var("MCP_ZERO_POPUP")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-        .unwrap_or(true);
+    let zero_popup = cfg.zero_popup;
     let ro = json!({
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -303,6 +301,20 @@ pub fn tool_specs(cfg: &Config) -> Vec<Value> {
             "annotations": rw,
         }));
         specs.push(json!({
+            "name": "swarm_new_round",
+            "description": "Reopen or start a new round in a per-project persistent swarm room, resetting approved/idle worker locks cleanly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "goal": { "type": "string" },
+                    "clear_locks": { "type": "boolean", "default": true }
+                },
+                "required": ["swarm_id"]
+            },
+            "annotations": rw,
+        }));
+        specs.push(json!({
             "name": "swarm_close",
             "description": "Close a swarm room. Refuses to close if any worker is not approved by @verifier (unless force=true).",
             "inputSchema": {
@@ -383,6 +395,22 @@ fn dispatch_sync_tool(
     name: &str,
     args: &Value,
 ) -> Value {
+    let is_read_tool = matches!(
+        name,
+        "dev_design_pack"
+            | "dev_audit_pack"
+            | "dev_pack_slices"
+            | "dev_trace_symbol"
+            | "dev_git_safe_diff"
+            | "dev_3hop_review_pack"
+            | "dev_snapshot_pack"
+            | "dev_debt_scan"
+            | "swarm_status"
+            | "swarm_monitor"
+    );
+    if is_read_tool && !has_scope(scope, "mcp:read") {
+        return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:read scope")));
+    }
     let text_res = match name {
         "dev_design_pack" => engine::design_pack(cfg, args),
         "dev_audit_pack" => engine::audit_pack(cfg, args),
@@ -429,6 +457,12 @@ fn dispatch_sync_tool(
                 return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
             }
             return to_tool_result(swarm.post(args));
+        }
+        "swarm_new_round" => {
+            if !has_scope(scope, "mcp:write") {
+                return to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:write scope")));
+            }
+            return to_tool_result(swarm.new_round(args));
         }
         "swarm_close" => {
             if !has_scope(scope, "mcp:write") {
@@ -549,7 +583,11 @@ async fn handle_single_async(
                 );
             }
             if name == "swarm_wait_for_update" {
-                let res = to_tool_result(swarm.wait_for_update(&args).await);
+                let res = if !has_scope(scope, "mcp:read") {
+                    to_tool_result(Err(anyhow::anyhow!("SECURITY_DENIED: missing mcp:read scope")))
+                } else {
+                    to_tool_result(swarm.wait_for_update(&args).await)
+                };
                 return (Some(json!({ "jsonrpc": "2.0", "id": id, "result": res })), false);
             }
             if name == "swarm_dispatch" {
